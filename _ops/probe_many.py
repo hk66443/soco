@@ -92,55 +92,109 @@ def wait_port(port, timeout=6.0):
     return False
 
 
+def _transport(node):
+    net = (node.get('network') or '').lower()
+    ns = node.get('networkSettings') or node.get('network_settings') or {}
+    if net == 'ws':
+        t = {'type': 'ws', 'path': ns.get('path') or '/'}
+        hdrs = ns.get('headers') or {}
+        if hdrs.get('Host'):
+            t['headers'] = {'Host': hdrs['Host']}
+        return t
+    if net == 'grpc':
+        return {'type': 'grpc', 'service_name': ns.get('serviceName') or ns.get('service_name') or ''}
+    return None
+
+
 def build_cfg(conf, node, user, port):
-    stype = conf.get('server_type', 'vless')
+    stype = (conf.get('server_type') or 'vless').lower()
+    if not node.get('server_port'):
+        raise SystemExit('面板 config 缺少 server_port（%s 节点）' % stype)
+    if not user.get('uuid'):
+        raise SystemExit('面板用户缺少 uuid（%s 需要）；查面板用户表' % stype)
+    sport = int(node['server_port'])
+    tls = node.get('tls_settings') or {}
+    sni = tls.get('server_name') or node.get('host') or ''
+
     if stype == 'ss':
-        for k in ('cipher', 'server_key', 'server_port'):
-            if not node.get(k):
-                raise SystemExit('面板 config 缺少 %s（ss 节点）；查面板侧该节点的 ss 配置' % k)
-        if not user.get('uuid'):
-            raise SystemExit('面板用户缺少 uuid')
-        uk = base64.b64encode(str(uuid.UUID(user['uuid'])).encode('utf-8')[:32]).decode()
+        if not node.get('cipher'):
+            raise SystemExit('面板 config 缺少 cipher（ss 节点）；查面板侧该节点的 ss 配置')
+        cipher = node['cipher']
+        if cipher.startswith('2022-'):
+            if not node.get('server_key'):
+                raise SystemExit('面板 config 缺少 server_key（ss 节点）；查面板侧该节点的 ss 配置')
+            uk = base64.b64encode(str(uuid.UUID(user['uuid'])).encode('utf-8')[:32]).decode()
+            pw = node['server_key'] + ':' + uk
+        else:
+            pw = str(user['uuid'])
         out = {'type': 'shadowsocks', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': int(node['server_port']), 'method': node['cipher'],
-               'password': node['server_key'] + ':' + uk, 'network': 'tcp'}
+               'server_port': sport, 'method': cipher, 'password': pw, 'network': 'tcp'}
+    elif stype == 'trojan':
+        out = {'type': 'trojan', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'password': str(user['uuid']),
+               'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+        tr = _transport(node)
+        if tr:
+            out['transport'] = tr
+    elif stype in ('vmess', 'v2ray'):
+        out = {'type': 'vmess', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'uuid': str(user['uuid']), 'security': 'auto', 'alter_id': 0}
+        if node.get('tls'):
+            out['tls'] = {'enabled': True, 'insecure': True, 'server_name': sni}
+        tr = _transport(node)
+        if tr:
+            out['transport'] = tr
     else:
-        # 以前这里直接 user['uuid']：面板某个用户缺 uuid 时抛 KeyError，整轮探针留一堆 traceback
-        if not user.get('uuid'):
-            raise SystemExit('面板用户缺少 uuid（%s 需要）；查面板用户表' % stype)
-        tls = node.get('tls_settings') or {}
-        if not tls.get('public_key'):
-            # REALITY 必须要有 public_key；面板没配好时以前会生成非法配置 → sing-box 起不来 → 全 FAIL
-            raise SystemExit('节点是 %s + REALITY，但面板 config 没有 tls_settings.public_key'
-                             '（面板侧这个节点没配 REALITY？）' % stype)
-        out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': int(node['server_port']), 'uuid': user['uuid'],
-               'flow': node.get('flow') or 'xtls-rprx-vision',
-               'tls': {'enabled': True, 'server_name': tls.get('server_name') or 'www.apple.com',
-                       'utls': {'enabled': True, 'fingerprint': 'chrome'},
-                       'reality': {'enabled': True, 'public_key': tls.get('public_key'),
-                                   'short_id': tls.get('short_id') or ''}}}
+        if node.get('tls') == 1 and not tls.get('public_key'):
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid'],
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if node.get('flow'):
+                out['flow'] = node['flow']
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+        else:
+            if not tls.get('public_key'):
+                # REALITY 必须要有 public_key；面板没配好时以前会生成非法配置 → sing-box 起不来 → 全 FAIL
+                raise SystemExit('节点是 %s + REALITY，但面板 config 没有 tls_settings.public_key'
+                                 '（面板侧这个节点没配 REALITY？）' % stype)
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid'],
+                   'flow': node.get('flow') or 'xtls-rprx-vision',
+                   'tls': {'enabled': True, 'server_name': tls.get('server_name') or 'www.apple.com',
+                           'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                           'reality': {'enabled': True, 'public_key': tls.get('public_key'),
+                                       'short_id': tls.get('short_id') or ''}}}
     return {'log': {'level': 'error'},
             'inbounds': [{'type': 'socks', 'tag': 'in', 'listen': '127.0.0.1', 'listen_port': port}],
             'outbounds': [out], 'route': {'final': 'node'}}
 
 
 def main():
-    try:
-        count = int(sys.argv[1]) if len(sys.argv) > 1 else 12
-    except ValueError:
-        print('count 必须是正整数（或 all）：%s' % sys.argv[1])
-        return 2
-    if count < 0:
-        print('count 不能是负数：%s' % count)
-        return 2
+    raw_count = sys.argv[1].strip() if len(sys.argv) > 1 else '12'
+    if raw_count.lower() == 'all':
+        count = None
+    else:
+        try:
+            count = int(raw_count)
+        except ValueError:
+            print('count 必须是正整数（或 all）：%s' % raw_count)
+            return 2
+        if count <= 0:
+            print('count 必须是正整数（或 all）：%s' % count)
+            return 2
     idx_arg = sys.argv[2] if len(sys.argv) > 2 else ''
     if idx_arg and not all(x.strip().isdigit() for x in idx_arg.split(',') if x.strip()):
         print('索引只能是逗号分隔的数字：%s' % idx_arg)
         return 2
+    if CONF is None or not CONF.is_file():
+        print('找不到配置文件（/etc/soga/soga.conf 或 /etc/soco/soco.conf，或设置 SO_PROBE_CONF）')
+        return 2
     conf = kv(CONF)
     cfg = panel(conf, 'config')
-    users = panel(conf, 'user')['users']
+    resp = panel(conf, 'user')
+    users = (resp.get('users') if isinstance(resp, dict) else None) or []
     n = len(users)
     if n == 0:
         # 面板这个节点一个用户都没有：以前 idxs 为空 → TOTAL ok=0/0 → rc=0（假成功）
@@ -148,7 +202,7 @@ def main():
         return 3
     if idx_arg:
         idxs = [int(x) - 1 for x in idx_arg.split(',') if 1 <= int(x) <= n]
-    elif count >= n:
+    elif count is None or count >= n:
         idxs = list(range(n))
     else:
         step = max(1, n // count)

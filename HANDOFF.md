@@ -1,5 +1,7 @@
 # HANDOFF — 接手包（换电脑 / 换 AI 必读）
 
+> **文档校正（2026-12 体检）**：`_push` 公开仓库实际 HEAD = `b6118fe`（下文出现的 `0334789`/`e76e75d`/`82410df` 均为各轮历史提交，非当前 HEAD）。本轮已修：卸载漏停 routes-guard 单元、`/etc/hosts` 读写编码、单测日期炸弹，并统一了重复副本版本。
+
 > 目标：让你在**没有任何上下文**的情况下，30 分钟内能：看懂现状 → 连上机器 → 验证服务 → 继续干活。
 > 配套阅读：[README.md](README.md)（总览）、[BYPASS.md](BYPASS.md)（根因与实验）、[amd64/deploy/RUNBOOK.md](amd64/deploy/RUNBOOK.md)（运维手册）。
 
@@ -289,12 +291,12 @@ systemctl restart soco.service
    另修掉 `routes.toml` 加载失败的静默故障（详见 [arm64/evidence/ARM_STREAM_ROUTES_FIX_20261123.md](arm64/evidence/ARM_STREAM_ROUTES_FIX_20261123.md)）。
 6. **出正式 release**：`packaging/` 里是旧包装（install/verify/manifest/checker），若要发布需要把本轮 amd64 产物与 sink/hosts 方案纳入 manifest。
 7. **多实例并发压测**：`soco@.service` 已补 `SOCO_INSTANCE=%i` + `WorkingDirectory`，但本轮只做单实例复测。
-8. ~~**公开仓库 `_push/` 必须重新推送（阻塞项）**~~ **（2026-11-27 已完成，现 HEAD `e76e75d`）**：
+8. ~~**公开仓库 `_push/` 必须重新推送（阻塞项）**~~ **（2026-11-27 已完成，现 HEAD `b6118fe`）**：
    - `9d18377`：控制台交互加固（EOF 不再静默杀进程、`conf check` NameError、`logs 20` 语义、
      实例僵尸误判 PASS、`inst remove --yes`、`conf get`、菜单 `?`/大写退出）
    - `e76e75d`：第二轮（`install.sh` 改为**每次拉最新并覆盖**、部署互斥锁、备份默认保留 3 份、
      `rollback --file` + 解包路径白名单、`/etc/hosts` 不可写判 FAIL、`inst remove` 清私有目录、`.gitignore` 加密钥规则）
-   - 远端 `main` = `e76e75d`；`raw.githubusercontent.com/hk66443/soco/main/console/so-console`
+   - 远端 `main` = `b6118fe`；`raw.githubusercontent.com/hk66443/soco/main/console/so-console`
      = `5ded1556…`（82,731 B）、`packaging/soco-watchdog.py` = `f544137a…`
    - **存量机器现在能自动更新了**：重跑一键命令会打印「覆盖更新程序文件」，实测把 console 降级成旧版后
      重跑 **1 s** 就回到 GitHub 版本，`/etc` 下配置不动（要保留本地改动用 `SO_SKIP_PULL=1`）

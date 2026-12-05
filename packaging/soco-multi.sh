@@ -99,6 +99,7 @@ cmd_new() {
     local name="${1:-}"; shift || true
     [[ -n "$name" ]] || { err "用法: soco new <name> [k=v ...]"; exit 1; }
     [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { err "实例名只能用字母数字 _ -"; exit 1; }
+    [[ "$name" != "soga" && "$name" != "soco" ]] || { err "实例名不能是保留名 soga / soco"; exit 2; }
     local f; f=$(conf_of "$name")
     if [[ -f "$f" ]]; then err "实例 $name 已存在：$f"; exit 1; fi
     cp -a "$MAIN_CONF" "$f"
@@ -125,6 +126,9 @@ cmd_remove() {
     ensure_layout
     [[ $# -gt 0 ]] || { err "用法: soco remove <name> [name...]"; exit 1; }
     for name in "$@"; do
+        if [[ "$name" == "soga" || "$name" == "soco" ]]; then
+            err "不能用 remove 删除保留名/主配置: $name"; exit 2
+        fi
         local f; f=$(conf_of "$name")
         [[ -f "$f" ]] || { warn "实例不存在: $name"; continue; }
         systemctl disable --now "soco@$name" >/dev/null 2>&1
@@ -138,6 +142,8 @@ cmd_rename() {
     ensure_layout
     local old="${1:-}" new="${2:-}"
     [[ -n "$old" && -n "$new" ]] || { err "用法: soco rename <old> <new>"; exit 1; }
+    [[ "$old" != "soga" && "$old" != "soco" && "$new" != "soga" && "$new" != "soco" ]] || { err "实例名不能是保留名 soga / soco"; exit 2; }
+    [[ "$new" =~ ^[A-Za-z0-9_-]+$ ]] || { err "新实例名只能用字母数字 _ -"; exit 1; }
     [[ -f "$(conf_of "$old")" ]] || { err "实例不存在: $old"; exit 1; }
     [[ -f "$(conf_of "$new")" ]] && { err "目标实例已存在: $new"; exit 1; }
     systemctl disable --now "soco@$old" >/dev/null 2>&1
@@ -154,9 +160,7 @@ cmd_ctl() { # start|stop|restart|enable|disable
     local act="$1" name="${2:-}"
     ensure_layout
     if [[ -z "$name" ]]; then
-        if [[ "$act" == "stop" || "$act" == "restart" ]]; then
-            systemctl "$act" soco >/dev/null 2>&1 || true
-        fi
+        systemctl "$act" soco >/dev/null 2>&1 || true
         for n in $(names); do systemctl "$act" "soco@$n" >/dev/null 2>&1 || true; done
         ok "已对所有实例执行 $act"
         return
@@ -259,8 +263,16 @@ cmd_uninstall() {
             if awk -v list="$lh" '
                 BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) ours[a[i]] = 1 }
                 /^[[:space:]]*#/ { print; next }
-                NF >= 2 { for (i = 2; i <= NF; i++) if ($i in ours) next; print; next }
-                { print }' /etc/hosts > "$ht"; then
+                {
+                    orig = $0
+                    body = $0
+                    sub(/#.*/, "", body)
+                    m = split(body, f, /[[:space:]]+/)
+                    if (m >= 2) {
+                        for (i = 2; i <= m; i++) if (f[i] in ours) next
+                    }
+                    print orig
+                }' /etc/hosts > "$ht"; then
                 chmod --reference=/etc/hosts "$ht" 2>/dev/null || chmod 644 "$ht"
                 chown --reference=/etc/hosts "$ht" 2>/dev/null || true
                 mv -f "$ht" /etc/hosts

@@ -250,7 +250,7 @@ def arch():
 
 def read_hosts():
     try:
-        return Path('/etc/hosts').read_text(errors='replace')
+        return Path('/etc/hosts').read_text(encoding='utf-8', errors='replace')
     except OSError:
         return ''
 
@@ -959,7 +959,9 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         for src, dst, mode in ((pkg / '_ops' / 'probe_many.py', bd / 'probe_many.py', 0o755),
                                (pkg / 'packaging' / 'soco-watchdog.py', bd / 'soco-watchdog.py', 0o755),
                                (pkg / 'packaging' / 'routes-guard.py', bd / 'routes-guard.py', 0o755),
-                               (pkg / 'amd64' / 'src' / 'licence-sink.py', bd / 'licence' / 'sink.py', 0o755)):
+                               (pkg / 'amd64' / 'src' / 'licence-sink.py', bd / 'licence' / 'sink.py', 0o755),
+                               (pkg / 'packaging' / 'soco-multi.sh', Path('/usr/bin/soco'), 0o755),
+                               (pkg / 'packaging' / 'soga-compat.sh', Path('/usr/bin/soga'), 0o755)):
             if src.is_file():
                 shutil.copy2(src, dst)
                 os.chmod(dst, mode)
@@ -1009,7 +1011,7 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         missing = [h for h in LICENCE_HOSTS if h not in read_hosts()]
         if missing:
             try:
-                with Path('/etc/hosts').open('a') as f:
+                with Path('/etc/hosts').open('a', encoding='utf-8') as f:
                     f.write(''.join('\n127.0.0.1 %s\n' % h for h in missing))
             except OSError as e:
                 # 只读 /etc/hosts（容器、immutable 属性）时以前直接 traceback；
@@ -1973,20 +1975,22 @@ def cmd_version(c, _a):
 
 
 def _unit_names(c):
-    """本项目可能留下的所有单元名（含多实例）。"""
-    names = ['soco', 'soco-watchdog', 'soco-licence-sink', 'soco-sink-redirect',
-             'soco-routes-guard.path', 'soco-routes-guard.service', 'soco-mesh', 'soga']
+    """本项目可能留下的所有单元名（含多实例）。
+    顺序有讲究：先停 soco-watchdog 与 routes-guard，避免停完 soco 后又被 watchdog 拉起来。
+    """
+    names = ['soco-watchdog.service', 'soco-routes-guard.path', 'soco-routes-guard.service',
+             'soco.service', 'soco-licence-sink.service', 'soco-sink-redirect.service',
+             'soco-mesh.service', 'soga.service']
     try:
         for p in Path(c['inst_dir']).glob('*.conf'):
             if p.stem not in ('soga', 'soco'):
-                names.append('soco@%s' % p.stem)
+                names.append('soco@%s.service' % p.stem)
     except OSError:
         pass
     try:
         for ln in Path('/etc/systemd/system/multi-user.target.wants').glob('soco@*.service'):
-            n = ln.name[:-len('.service')]
-            if n not in names:
-                names.append(n)
+            if ln.name not in names:
+                names.append(ln.name)
     except OSError:
         pass
     return names
@@ -2010,7 +2014,7 @@ def strip_hosts_lines(path, hosts):
     - 先写临时文件再 os.replace：中途被杀不会留下半截 /etc/hosts（那是 DNS 全挂）。
     """
     p = Path(path)
-    lines = p.read_text(errors='replace').splitlines()
+    lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
     kept, removed = [], 0
     for ln in lines:
         body = ln.split('#', 1)[0].strip()
@@ -2060,7 +2064,7 @@ def cmd_uninstall(c, a):
     us_dir = Path('/etc/systemd/system')
     wants = us_dir / 'multi-user.target.wants'
     present = [u for u in units
-               if (us_dir / (u + '.service')).exists() or (wants / (u + '.service')).exists()]
+               if (us_dir / u).exists() or (wants / u).exists()]
     for u in present:
         sh(['systemctl', 'stop', u])
         sh(['systemctl', 'disable', u])
@@ -2126,7 +2130,7 @@ def cmd_uninstall(c, a):
         warn('nft 链 ip nat redir 还在（可能被别的组件按同名重建了，手工确认下）')
     kv('nft', '已删本项目链 ip nat redir / 遗留表 ip soco_sink（ip nat 表保留）')
 
-    left_units = [u for u in units if (Path('/etc/systemd/system') / (u + '.service')).exists()]
+    left_units = [u for u in units if (Path('/etc/systemd/system') / u).exists()]
     kv('剩余单元', ', '.join(left_units) or '无')
     kv('剩余目录', ', '.join(str(d) for d in dirs if d.exists()) or '无')
     say('')

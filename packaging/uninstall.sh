@@ -37,7 +37,11 @@ if [ "$YES" -ne 1 ]; then
     echo ""
     echo "将停止并删除：soco / soco@* / watchdog / licence-sink / sink-redirect / routes-guard"
     echo "将删除：${BIN_DIR}、/usr/bin/soco* 辅助命令、/etc/hosts 里本项目的 4 条授权域名"
-    echo "将保留：/etc/soga 配置$( [ "$PURGE" -eq 1 ] && echo '' || echo '（--purge 才删）')"
+    if [ "$PURGE" -eq 1 ]; then
+        echo "将删除：/etc/soga 与 /etc/soco 配置（--purge）"
+    else
+        echo "将保留：/etc/soga 配置（--purge 才删）"
+    fi
     printf '确认卸载？输入 yes: '
     read -r ans
     [ "$ans" = "yes" ] || { echo "已取消"; exit 0; }
@@ -92,8 +96,16 @@ if grep -qE "([[:space:]]|^)($(echo "$LICENCE_HOSTS" | tr ' ' '|'))([[:space:]]|
         if awk -v list="$LICENCE_HOSTS" '
             BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) ours[a[i]] = 1 }
             /^[[:space:]]*#/ { print; next }
-            NF >= 2 { for (i = 2; i <= NF; i++) if ($i in ours) next; print; next }
-            { print }' /etc/hosts > "$tmp"; then
+            {
+                orig = $0
+                body = $0
+                sub(/#.*/, "", body)
+                m = split(body, f, /[[:space:]]+/)
+                if (m >= 2) {
+                    for (i = 2; i <= m; i++) if (f[i] in ours) next
+                }
+                print orig
+            }' /etc/hosts > "$tmp"; then
             chmod --reference=/etc/hosts "$tmp" 2>/dev/null || chmod 644 "$tmp"
             chown --reference=/etc/hosts "$tmp" 2>/dev/null || true
             mv -f "$tmp" /etc/hosts && echo "  已删除授权域名条目"

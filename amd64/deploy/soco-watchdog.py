@@ -99,27 +99,76 @@ def panel(conf, what):
         raise RuntimeError('panel returned non-JSON: %s' % out.stdout[:120].replace('\n', ' '))
 
 
+def _transport(node):
+    net = (node.get('network') or '').lower()
+    ns = node.get('networkSettings') or node.get('network_settings') or {}
+    if net == 'ws':
+        t = {'type': 'ws', 'path': ns.get('path') or '/'}
+        hdrs = ns.get('headers') or {}
+        if hdrs.get('Host'):
+            t['headers'] = {'Host': hdrs['Host']}
+        return t
+    if net == 'grpc':
+        return {'type': 'grpc', 'service_name': ns.get('serviceName') or ns.get('service_name') or ''}
+    return None
+
+
 def build_cfg(conf, node, user, port):
-    stype = conf.get('server_type', 'vless')
+    stype = (conf.get('server_type') or 'vless').lower()
+    sport = int(node['server_port'])
+    tls = node.get('tls_settings') or {}
+    sni = tls.get('server_name') or node.get('host') or ''
+
     if stype == 'ss':
-        uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:32]).decode()
+        cipher = node['cipher']
+        if cipher.startswith('2022-'):
+            uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:32]).decode()
+            pw = node['server_key'] + ':' + uk
+        else:
+            pw = str(user['uuid'])
         out = {'type': 'shadowsocks', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': int(node['server_port']), 'method': node['cipher'],
-               'password': node['server_key'] + ':' + uk, 'network': 'tcp'}
-        key = '%s|%s|%s' % (node['cipher'], node['server_port'], uk)
+               'server_port': sport, 'method': cipher, 'password': pw, 'network': 'tcp'}
+        key = 'ss|%s|%s|%s' % (cipher, sport, pw)
+    elif stype == 'trojan':
+        out = {'type': 'trojan', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'password': str(user['uuid']),
+               'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+        tr = _transport(node)
+        if tr:
+            out['transport'] = tr
+        key = 'trojan|%s|%s|%s' % (sport, user['uuid'], sni)
+    elif stype in ('vmess', 'v2ray'):
+        out = {'type': 'vmess', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'uuid': str(user['uuid']), 'security': 'auto', 'alter_id': 0}
+        if node.get('tls'):
+            out['tls'] = {'enabled': True, 'insecure': True, 'server_name': sni}
+        tr = _transport(node)
+        if tr:
+            out['transport'] = tr
+        key = 'vmess|%s|%s|%s' % (sport, user['uuid'], node.get('network') or '')
     else:
-        tls = node.get('tls_settings') or {}
-        out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': int(node['server_port']), 'uuid': user['uuid'],
-               'flow': node.get('flow') or 'xtls-rprx-vision',
-               'tls': {'enabled': True,
-                       'server_name': tls.get('server_name') or 'www.apple.com',
-                       'utls': {'enabled': True, 'fingerprint': 'chrome'},
-                       'reality': {'enabled': True,
-                                   'public_key': tls.get('public_key'),
-                                   'short_id': tls.get('short_id') or ''}}}
-        key = '%s|%s|%s|%s' % (node['server_port'], user['uuid'],
-                               tls.get('public_key'), tls.get('short_id'))
+        if node.get('tls') == 1 and not tls.get('public_key'):
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid'],
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if node.get('flow'):
+                out['flow'] = node['flow']
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+            key = 'vless-tls|%s|%s|%s' % (sport, user['uuid'], sni)
+        else:
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid'],
+                   'flow': node.get('flow') or 'xtls-rprx-vision',
+                   'tls': {'enabled': True,
+                           'server_name': tls.get('server_name') or 'www.apple.com',
+                           'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                           'reality': {'enabled': True,
+                                       'public_key': tls.get('public_key'),
+                                       'short_id': tls.get('short_id') or ''}}}
+            key = 'vless|%s|%s|%s|%s' % (sport, user['uuid'],
+                                         tls.get('public_key'), tls.get('short_id'))
     cfg = {'log': {'level': 'error'},
            'inbounds': [{'type': 'socks', 'tag': 'in', 'listen': '127.0.0.1',
                          'listen_port': port}],
@@ -155,7 +204,15 @@ def restart(reason, extra=None):
     if extra:
         rec.update(extra)
     log(rec)
-    subprocess.run(['systemctl', 'restart', SERVICE], capture_output=True, timeout=90)
+    rc = -1
+    try:
+        rc = subprocess.run(['systemctl', 'restart', SERVICE],
+                            capture_output=True, timeout=90).returncode
+    except Exception as e:               # systemctl 超时/不存在：不要让 watchdog 自己崩掉
+        log({'event': 'restart_error', 'reason': reason,
+             'type': type(e).__name__, 'message': str(e)[:120]})
+    if rc != 0:
+        log({'event': 'restart_failed', 'reason': reason, 'rc': rc})
     time.sleep(25)
 
 
@@ -260,6 +317,7 @@ def main():
                 restarts += 1
                 restart('preemptive_before_key_check',
                         {'soco_uptime_s': round(up, 1), 'restarts': restarts})
+                continue
             if up is not None and up < 30:
                 time.sleep(PROBE_EVERY)
                 continue
@@ -302,7 +360,9 @@ def main():
                 if storm:
                     log({'event': 'storm_cleared', 'restarts_before': restarts})
                     storm = False
-                    restarts = 0
+                # 成功一次就清零：以前只在 storm 时清零，几小时前那 1–4 次会一直累加，
+                # 下一次连续失败很快就撞到 STORM_LIMIT → 该重启时反而不重启了
+                restarts = 0
                 fails = 0
             else:
                 fails += 1

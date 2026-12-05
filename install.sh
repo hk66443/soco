@@ -54,6 +54,22 @@ else
     # 项目包也放 /var/tmp：/tmp 常是 tmpfs（实测 482 MB），解包 + 后续写盘挤在一起容易炸
     tmp="$(mktemp -d /var/tmp/so-src.XXXXXX 2>/dev/null || mktemp -d)"
     TMP_PATHS+=("$tmp")
+    # 用 tar 覆盖（保留 DEST 里多出来的文件）。install.sh 自身只在**可能被自己覆盖**时排除：
+    # 用户就在 /root/so 里 `bash install.sh` 时，执行途中覆盖这个文件会让 bash 按已打开的 fd
+    # 读新内容 → 后半段行为错乱（实测：新版脚本跑出旧版行为）。但 `bash <(curl …)` 跑的是
+    # /dev/fd/63，不属于这种情况 —— 一律排除会让机器上永远留着第一次装的那份旧 install.sh
+    # （实测就是这样：pull 完 /root/so/install.sh 还是上一轮的 hash）。
+    # 在 curl 与 git clone 两个分支之前统一计算，避免回退 git clone 时漏排除自身。
+    cur=""
+    case "$0" in
+        */*) cur="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")" ;;
+    esac
+    tar_excl=""
+    if [ -n "$cur" ] && [ -f "${DEST}/install.sh" ] \
+       && [ "$(readlink -f "$cur" 2>/dev/null)" = "$(readlink -f "${DEST}/install.sh" 2>/dev/null)" ]; then
+        tar_excl="--exclude=./install.sh"
+        say "   （正在执行 ${DEST}/install.sh：跳过覆盖它自己）"
+    fi
     if curl -fsSL --retry 3 --max-time 300 "$TARBALL" -o "${tmp}/so.tgz"; then
         say "   下载完成，覆盖更新程序文件（/etc 下的配置不动；要保留本地改动可设 SO_SKIP_PULL=1）"
         tar xzf "${tmp}/so.tgz" -C "$tmp" || { rm -rf "$tmp"; die "项目包解包失败：${tmp}/so.tgz"; }
@@ -62,21 +78,6 @@ else
         src="$(find "$tmp" -maxdepth 1 -type d -name 'soco-*' -print -quit)"
         [ -n "$src" ] || { rm -rf "$tmp"; die "解包后找不到项目目录"; }
         mkdir -p "$DEST"
-        # 用 tar 覆盖（保留 DEST 里多出来的文件）。install.sh 自身只在**可能被自己覆盖**时排除：
-        # 用户就在 /root/so 里 `bash install.sh` 时，执行途中覆盖这个文件会让 bash 按已打开的 fd
-        # 读新内容 → 后半段行为错乱（实测：新版脚本跑出旧版行为）。但 `bash <(curl …)` 跑的是
-        # /dev/fd/63，不属于这种情况 —— 一律排除会让机器上永远留着第一次装的那份旧 install.sh
-        # （实测就是这样：pull 完 /root/so/install.sh 还是上一轮的 hash）。
-        cur=""
-        case "$0" in
-            */*) cur="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")" ;;
-        esac
-        tar_excl=""
-        if [ -n "$cur" ] && [ -f "${DEST}/install.sh" ] \
-           && [ "$(readlink -f "$cur" 2>/dev/null)" = "$(readlink -f "${DEST}/install.sh" 2>/dev/null)" ]; then
-            tar_excl="--exclude=./install.sh"
-            say "   （正在执行 ${DEST}/install.sh：跳过覆盖它自己）"
-        fi
         ( cd "$src" && tar cf - ${tar_excl:-} . ) | ( cd "$DEST" && tar xf - ) \
             || { rm -rf "$tmp"; die "复制项目到 ${DEST} 失败"; }
     elif command -v git >/dev/null 2>&1; then
@@ -178,11 +179,14 @@ fi
 # （ARM 上实测：console 已是新版，probe_many.py 还是旧的）。旧文件先备份。
 if [ -d "${BIN_DIR}" ]; then
     synced=0
+    watchdog_synced=0
     for pair in \
         "${DEST}/_ops/probe_many.py|${BIN_DIR}/probe_many.py" \
         "${DEST}/packaging/soco-watchdog.py|${BIN_DIR}/soco-watchdog.py" \
         "${DEST}/packaging/routes-guard.py|${BIN_DIR}/routes-guard.py" \
-        "${DEST}/amd64/src/licence-sink.py|${BIN_DIR}/licence/sink.py"; do
+        "${DEST}/amd64/src/licence-sink.py|${BIN_DIR}/licence/sink.py" \
+        "${DEST}/packaging/soco-multi.sh|/usr/bin/soco" \
+        "${DEST}/packaging/soga-compat.sh|/usr/bin/soga"; do
         src="${pair%%|*}"; dst="${pair##*|}"
         [ -f "$src" ] || continue
         mkdir -p "$(dirname "$dst")" 2>/dev/null || true
@@ -193,6 +197,7 @@ if [ -d "${BIN_DIR}" ]; then
         if install -m 755 "$src" "$dst"; then
             say "   同步 $(basename "$dst")"
             synced=$((synced+1))
+            [ "$(basename "$dst")" = "soco-watchdog.py" ] && watchdog_synced=1
         else
             say "   !! 同步失败（权限/只读？）：$dst"
         fi
@@ -200,7 +205,8 @@ if [ -d "${BIN_DIR}" ]; then
     if [ "$synced" = "0" ]; then
         say "== 运行期脚本已是最新"
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet soco-watchdog 2>/dev/null; then
+    if [ "$watchdog_synced" = "1" ] && command -v systemctl >/dev/null 2>&1 \
+       && systemctl is-active --quiet soco-watchdog 2>/dev/null; then
         say "   （watchdog 已更新，新的探针逻辑在 systemctl restart soco-watchdog 后生效）"
     fi
 fi

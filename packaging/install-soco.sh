@@ -21,8 +21,8 @@ err()  { echo -e "${RED}$*${PLAIN}" >&2; }
 BIN_SRC=""; LIB_SRC=""; NO_RESTART=0; WITH_WATCHDOG=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --bin) BIN_SRC="${2:-}"; shift 2 ;;
-        --lib) LIB_SRC="${2:-}"; shift 2 ;;
+        --bin) [[ $# -ge 2 && -n "${2:-}" ]] || { err "--bin 需要指定文件路径或 URL"; exit 1; }; BIN_SRC="$2"; shift 2 ;;
+        --lib) [[ $# -ge 2 && -n "${2:-}" ]] || { err "--lib 需要指定文件路径或 URL"; exit 1; }; LIB_SRC="$2"; shift 2 ;;
         --no-restart) NO_RESTART=1; shift ;;
         --with-watchdog) WITH_WATCHDOG=1; shift ;;
         *) err "未知参数: $1"; exit 1 ;;
