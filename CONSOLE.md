@@ -1,4 +1,4 @@
-# CONSOLE · `so-console` 命令参考（v2.2）
+# CONSOLE · `so-console` 命令参考（v2.3）
 
 单文件、无第三方依赖（`python3` ≥ 3.8），amd64 / arm64 同一份。
 两种用法等价：**交互控制台**（不带参数）与**直接命令**（适合脚本化）。安装后会自动建立 `/usr/local/bin/so-console` 全局命令。
@@ -159,28 +159,22 @@ so-console inst remove jp1                        # 停服 + 删配置（会二�
 
 ---
 
-## 5. 流媒体分流（只读）
+## 5. 流媒体分流（一键配置与切换，amd64 / arm64 通用）
 
-分流由**其它程序**负责，本控制台只查看，不写文件：
+控制台已内置流媒体路由配置（无需再装 `nfu` / `jq` / `wget` / `screen`），自动拉取实时地区列表、写入 `/etc/soga/routes.toml`（`0600`）、缺 `geoip.dat`/`geosite.dat` 时自动补齐，并走正规 `systemctl restart soco`（保留 `LD_PRELOAD` 与 600s 闸门）：
 
 ```bash
-so-console routes          # 规则数 / 首个出站 / 最近一次加载结果
-so-console routes show     # 额外列出前若干条规则字段
-so-console routes validate # 只做 TOML 合法性检查（不动文件）
+so-console routes setup                                 # 交互选择地区 + 输入 UUID + 重启生效
+so-console routes setup --area TW --uuid <UUID> --yes   # 非交互一键配置/切换地区（HK/TW/JP/KR/SG/UK/US/TM）
+so-console routes uuid                                  # 单独修改流媒体 UUID（并可选刷新路由）
+so-console routes status                                # 查看已保存地区、Geo 数据库与 soco 加载状态
+so-console routes show                                  # 查看所有出站规则明细
+so-console routes validate                              # TOML 语法合法性检查
+so-console routes disable [--yes]                       # 停用流媒体分流（备份移除 routes.toml + 重启）
 ```
 
-输出示例：
-
-```
-╭─ 流媒体分流（只读）
-  文件       · /etc/so**/routes.toml
-  规则数     · 11
-  首个出站   · node-xx.nfdns.xyz:20558
-  加载状态   · </etc/so**/routes.toml> success, routes num: 11, enable: true
-  提示       · 本控制台只读；改写由 nfu / 其它程序 + routes-guard 负责
-```
-
-`规则数 = 0` 或没有 `success` 行 → TOML 被写坏或被覆盖，用 `routes validate` 定位，恢复由你那条链路的工具负责。
+- 首次运行会自动兼容读取已有的 `/etc/nfu/config.json`（已设过的 UUID 直接沿用，回车即可）；
+- 写入时自动带 `# soco-route-managed` 标记，不会被 `soco-routes-guard` 静默覆盖回其它地区。
 
 ---
 
@@ -241,7 +235,7 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
 
 ```
 ╭─────────────────────────────────────────────────────────────
-│ so-console 2.2   amd64          2026-01-01 12:00:00
+│ so-console 2.3   amd64          2026-01-01 12:00:00
 ╰─────────────────────────────────────────────────────────────
   ── deploy ────────────────────────────
    1 install   部署 / 修复本机节点（向导：ID / 协议 / 面板 / 证书）
@@ -257,7 +251,7 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
    9 doctor    全量自检
   10 verify    指纹 / 适配层 / 单元
   ── 数据 ──────────────────────────────
-  11 routes    流媒体分流（只读查看）
+  11 routes    流媒体分流（一键配置 / 切换地区 / UUID / 校验 / 停用）
   12 backup    备份（二进制 + 配置）
   13 rollback  从备份回滚
   14 paths     真实路径

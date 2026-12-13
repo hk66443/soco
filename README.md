@@ -46,7 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh | bash
 | `so-console logs [unit] [行数]` | 查看日志（默认主服务最后 100 行） |
 | `so-console probe [3\|N\|all]` | 真实握手验证 |
 | `so-console gate` / `doctor` / `verify` | 600s 闸门自检 / 全量自检 / 指纹与适配层校验 |
-| `so-console users` / `routes` / `conf check` / `paths` | 用户数 / 分流只读 / 配置校验 / 真实路径 |
+| `so-console routes [setup\|uuid\|status\|show\|validate\|disable]` | 流媒体分流一键配置/切换地区/改 UUID（amd64/arm64 通用） |
+| `so-console users` / `conf check` / `paths` | 用户数 / 配置校验 / 真实路径 |
 | `so-console backup` / `rollback [file]` | 备份与回滚 |
 | `so-console uninstall [--purge] [--yes]` | 卸载（默认保留配置，加 `--purge` 一并清理） |
 

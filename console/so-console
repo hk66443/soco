@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.2
+"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.3
 
 设计原则
   · 客户只填四项：节点 ID、协议、面板地址、面板通信密钥；其余（端口/间隔/日志/单元/证书/闸门）自动处理。
@@ -9,7 +9,7 @@
   · 日志默认 info（默认可直接查看本地用户数；需要极省磁盘时可用 --log-level error）。
   · 证书 file 模式支持直接填证书目录（自动按域名/常见文件名匹配 cert 与 key）。
   · 环境预检缺 nft / openssl / ss / libsoco 依赖库 或 缺 sing-box-probe 时自动补装；纯 IPv6 环境自动配置 NAT64/DNS64。
-  · 流媒体分流由其它程序负责，本控制台只做「只读查看」。
+  · 流媒体分流已内置集成（11 routes 一键选地区 + 填 UUID + 自动补齐 geoip/geosite + 重启生效，amd64/arm64 通用）。
   · install 幂等：重复执行 = 修复。
 
 两种用法
@@ -33,8 +33,20 @@ import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = '2.2'
+VERSION = '2.3'
 SINGBOX_VER = os.environ.get('SO_SINGBOX_VER', 'v1.14.9')
+ROUTES_BASE = (os.environ.get('SO_ROUTES_BASE') or 'https://config.nfdns.xyz').rstrip('/')
+ROUTES_STATE = Path(os.environ.get('SO_ROUTES_STATE', '/etc/so/routes-stream.json'))
+ROUTES_MANAGED_MARK = '# soco-route-managed'
+ROUTES_AREA_ALIASES = {
+    '香港': 'hk', '台湾': 'tw', '台灣': 'tw', '日本': 'jp', '韩国': 'kr', '韓國': 'kr',
+    '新加坡': 'sg', '狮城': 'sg', '亚洲': 'sg', '英国': 'uk', '英國': 'uk',
+    '美国': 'us', '美國': 'us', '泰国': 'tm', '泰马': 'tm',
+}
+GEO_FILES = (
+    ('geoip.dat', 'https://github.com/v2fly/geoip/releases/latest/download/geoip.dat'),
+    ('geosite.dat', 'https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat'),
+)
 DNS64_CANDIDATES = (
     ('2001:67c:2b0::4', '2001:67c:2b0::6'),
     ('2a00:1098:2b::1', '2a00:1098:2c::1'),
@@ -2366,7 +2378,7 @@ def cmd_status(c, _a):
         kv('用户（本地）', '%s（历史快照，仅供参考）' % unum)
     kv('闸门计数(10m)', 'key_err=%d auth_fail=%d relay=%d'
        % (log.count('soga key'), log.count('auth failed'), log.count('tcp relay')))
-    kv('分流（只读）', last_routes_line(svc))
+    kv('流媒体分流', last_routes_line(svc))
     for u in ('soco-licence-sink', 'soco-sink-redirect', 'soco-watchdog'):
         kv(u, svc_state(u))
     main_stem = Path(c['conf']).stem
@@ -2544,39 +2556,575 @@ def cmd_gate(c, _a):
     return 0 if good else 1
 
 
+def _routes_base():
+    return (os.environ.get('SO_ROUTES_BASE') or ROUTES_BASE).rstrip('/')
+
+
+def _routes_state_path():
+    return Path(os.environ.get('SO_ROUTES_STATE') or str(ROUTES_STATE))
+
+
+def routes_state_load(state_path=None, nfu_path='/etc/nfu/config.json'):
+    """读取已保存的流媒体配置（UUID / 地区）；若尚无记录则自动兼容迁移 /etc/nfu/config.json。"""
+    p = Path(state_path) if state_path else _routes_state_path()
+    data = {}
+    if p.is_file():
+        try:
+            obj = json.loads(p.read_text(encoding='utf-8', errors='replace'))
+            if isinstance(obj, dict):
+                data = obj
+        except (OSError, ValueError):
+            pass
+    if not data.get('uuid') and nfu_path:
+        np = Path(nfu_path)
+        if np.is_file():
+            try:
+                nfu = json.loads(np.read_text(encoding='utf-8', errors='replace'))
+                if isinstance(nfu, dict):
+                    u = normalize_key(nfu.get('UUID') or '')
+                    if u and u != 'UserUUID':
+                        data['uuid'] = u
+                    oa = clean_input(nfu.get('OutArea') or '')
+                    if oa and oa != 'NoneOutArea' and not data.get('area_name'):
+                        data['area_name'] = oa
+            except (OSError, ValueError):
+                pass
+    return data
+
+
+def routes_state_save(state, state_path=None):
+    """原子保存流媒体配置（0600，含用户 UUID）。"""
+    p = Path(state_path) if state_path else _routes_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name('.' + p.name + '.tmp.%d' % os.getpid())
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp), str(p))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return p
+
+
+def parse_routes_services(raw_text):
+    """解析 service-information.json，过滤脏条目并规范化字段。返回 [{'name','domain','port','cipher'}, ...]。"""
+    try:
+        arr = json.loads(raw_text)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(arr, list):
+        return []
+    out_list = []
+    for item in arr:
+        if not isinstance(item, dict):
+            continue
+        name = clean_input(item.get('name') or '')
+        domain = clean_input(item.get('domain') or '')
+        try:
+            port = int(str(item.get('port') or '').strip())
+        except ValueError:
+            continue
+        if not name or not domain or not (1 <= port <= 65535):
+            continue
+        cipher = clean_input(item.get('cipher') or 'chacha20-ietf-poly1305')
+        out_list.append({'name': name, 'domain': domain, 'port': port, 'cipher': cipher})
+    return out_list
+
+
+def match_routes_area(services, query):
+    """精确匹配地区：支持编号（1..N）、地区码（TW/JP/HK/KR/SG/UK/US/TM）、中文名（台湾/日本…）、全名或域名。
+
+    不做宽泛子串匹配（防止误输入 'o'/'out'/'node' 静默命中第一个地区）。
+    """
+    q = clean_input(query)
+    if not q or not services:
+        return None
+    if q.isdigit():
+        idx = int(q)
+        if 1 <= idx <= len(services):
+            return services[idx - 1]
+        return None
+    ql = ROUTES_AREA_ALIASES.get(q, q).lower()
+    for s in services:
+        if s['name'].lower() == ql or s['domain'].lower() == ql:
+            return s
+    for s in services:
+        short = s['name'].split()[0].lower()
+        if short == ql or ('node-%s.' % ql) in s['domain'].lower():
+            return s
+    return None
+
+
+def validate_routes_uuid(raw):
+    """校验并清洗流媒体 UUID（不能含空白、引号或换行，避免写坏 TOML）。返回 (val, err)。"""
+    u = normalize_key(raw)
+    if not u:
+        return '', '流媒体 UUID 不能为空'
+    if len(u) < 4:
+        return '', '流媒体 UUID 过短：%s' % u
+    if any(ch in u for ch in ('"', "'", '\\', '\n', '\r', '\t')):
+        return '', '流媒体 UUID 含非法字符（引号/反斜杠）：%s' % u
+    return u, ''
+
+
+def validate_routes_toml_text(text):
+    """校验 routes.toml 语法与结构合法性（Python >=3.11 用 tomllib；3.8–3.10 走结构校验不报错）。
+
+    返回 (ok_bool, detail_msg)。
+    """
+    src = (text or '').replace('\r\n', '\n')
+    for ph in ('{UUID}', '{Out}', '{OutPort}'):
+        if ph in src:
+            return False, '存在未替换的模板占位符：%s' % ph
+    try:
+        import tomllib
+        parsed = tomllib.loads(src)
+        routes = parsed.get('routes')
+        if not isinstance(routes, list) or not routes:
+            return False, 'TOML 中没有有效的 [[routes]] 规则组'
+        return True, 'rules=%d' % len(routes)
+    except ImportError:
+        pass
+    except Exception as e:
+        return False, str(e)[:160]
+    # Python 3.8–3.10 兜底结构校验（Debian 11 / Ubuntu 22.04 无内置 tomllib）
+    n_routes = len(re.findall(r'^\s*\[\[routes\]\]\s*(?:#.*)?$', src, re.M))
+    n_outs = len(re.findall(r'^\s*\[\[routes\.Outs\]\]\s*(?:#.*)?$', src, re.M))
+    if n_routes == 0 or n_outs == 0:
+        return False, '缺少 [[routes]] 或 [[routes.Outs]] 段落'
+    in_arr = False
+    for idx, raw_ln in enumerate(src.splitlines(), 1):
+        s = raw_ln.strip()
+        if not s or s.startswith('#'):
+            continue
+        # 粗检双引号成对（忽略注释段内引号）
+        code_part = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
+        code_part = code_part.split('#', 1)[0]
+        if '"' in code_part:
+            return False, '第 %d 行存在未闭合双引号' % idx
+        if '=' in code_part and '[' in code_part and ']' not in code_part:
+            in_arr = True
+        elif in_arr and ']' in code_part:
+            in_arr = False
+    if in_arr:
+        return False, '存在未闭合的数组方括号 [...]'
+    return True, 'rules=%d（结构校验通过）' % n_routes
+
+
+def render_routes_toml(template_text, user_uuid, domain, port, area_name=''):
+    """渲染 soga/soco routes.toml 模板，校验无残留占位符且 TOML 语法合法。返回 (text, err)。"""
+    uid, uerr = validate_routes_uuid(user_uuid)
+    if uerr:
+        return '', uerr
+    dom = clean_input(domain)
+    try:
+        prt = int(str(port).strip())
+    except ValueError:
+        return '', '出站端口无效：%r' % (port,)
+    if not dom or not (1 <= prt <= 65535):
+        return '', '出站地址或端口无效：%s:%s' % (dom, port)
+    tpl = (template_text or '').replace('\r\n', '\n')
+    if '[[routes]]' not in tpl or '{UUID}' not in tpl:
+        return '', '下载到的路由模板内容异常（缺少 [[routes]] 或 {UUID} 占位符）'
+    rendered = tpl.replace('{UUID}', uid).replace('{Out}', dom).replace('{OutPort}', str(prt))
+    header = '%s area=%s out=%s:%d\n' % (ROUTES_MANAGED_MARK, area_name or dom, dom, prt)
+    if ROUTES_MANAGED_MARK not in rendered:
+        rendered = header + rendered
+    valid, detail = validate_routes_toml_text(rendered)
+    if not valid:
+        return '', '生成的 routes.toml 校验失败：%s' % detail
+    return rendered, ''
+
+
+def _curl_fetch_text(url, max_time=25):
+    """拉取远程 JSON/TOML 文本（含连接超时、重试与纯 IPv6 NAT64 自动回退）。"""
+    args = ['curl', '-fsSL', '--connect-timeout', '8', '--max-time', str(max_time),
+            '--retry', '2', '--retry-delay', '1', url]
+    rc, s = sh(args, timeout=max_time + 15)
+    if rc == 0 and s.strip():
+        return True, s
+    # 纯 IPv6 机器若尚未配置 NAT64，自动触发一次 NAT64 检测后重试
+    ok_net, _proxy = ensure_github_reachability()
+    if ok_net:
+        rc2, s2 = sh(args, timeout=max_time + 15)
+        if rc2 == 0 and s2.strip():
+            return True, s2
+    return False, s
+
+
+def fetch_routes_services():
+    """拉取流媒体实时地区列表（兼容 amd64 / arm64，无 jq/wget 依赖）。"""
+    url = '%s/service-information.json' % _routes_base()
+    good, raw = _curl_fetch_text(url, max_time=20)
+    if not good:
+        return [], '无法拉取流媒体地区列表（%s）：%s' % (url, raw.strip()[:120])
+    svcs = parse_routes_services(raw)
+    if not svcs:
+        return [], '流媒体地区列表格式异常或为空（%s）' % url
+    return svcs, ''
+
+
+def ensure_geo_files(inst_dir):
+    """确保 /etc/soga 下具备 geoip.dat 与 geosite.dat（纯 IPv6/弱网自动走镜像，不阻塞已存在文件）。"""
+    d = Path(inst_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    need = [(name, url) for name, url in GEO_FILES
+            if not ((d / name).is_file() and (d / name).stat().st_size > 1024)]
+    if not need:
+        return []
+    _ok, proxy = ensure_github_reachability()
+    failed_names = []
+    for name, url in need:
+        dst = d / name
+        tmp = d / ('.%s.new.%d' % (name, os.getpid()))
+        warn('正在自动补齐路由数据库 %s → %s …' % (name, dst))
+        fetched, _u = _curl_fetch_gh(url, tmp, max_time=180, proxy=proxy)
+        if fetched and tmp.is_file() and tmp.stat().st_size > 1024:
+            try:
+                os.chmod(tmp, 0o644)
+                os.replace(str(tmp), str(dst))
+                ok('已补齐 %s（%s）' % (name, human_size(dst)))
+            except OSError as e:
+                failed_names.append(name)
+                warn('写入 %s 失败：%s' % (dst, e))
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            failed_names.append(name)
+            warn('自动下载 %s 失败（soco 启动时会自行再尝试下载）' % name)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return failed_names
+
+
+def _restart_soco_for_routes(c):
+    """重启主服务与全部存活的多实例，使新的 routes.toml 立即在 amd64/arm64 上生效。"""
+    svc = c['service']
+    for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+        sh(['systemctl', 'start', dep_u])
+    restarted = []
+    if svc_state(svc) in ('active', 'activating', 'reloading') or Path('/etc/systemd/system/%s.service' % svc).is_file():
+        sh(['systemctl', 'restart', svc + '.service'])
+        restarted.append(svc)
+    for iname in _list_inst_names(c):
+        sv = inst_service(c, iname)
+        if svc_state(sv) == 'active':
+            sh(['systemctl', 'restart', sv])
+            restarted.append(sv)
+    if svc in restarted:
+        port = ''
+        for _ in range(24):
+            time.sleep(1.5)
+            port = port_of_service(svc) or det_port(c)
+            if port and port_listening(port):
+                break
+        if port and port_listening(port):
+            ok('%s 已重启并就绪（:%s）' % (svc, port))
+        else:
+            warn('%s 已触发重启，端口就绪中，请稍后 so-console status / routes 查看' % svc)
+    return restarted
+
+
+def _recent_routes_load_line(svc):
+    """仅读取最近 2 分钟（本次重启后）的 load routes config 日志，避免误读历史成功行。"""
+    s = journal(svc, '-2min')
+    for ln in reversed(s.splitlines()):
+        if 'load routes config' in ln:
+            return ln.split('load routes config')[-1].strip()[:90]
+    return '-'
+
+
+def _routes_apply(c, area, user_uuid, yes=False):
+    """下载模板、渲染、校验、备份、原子写入 /etc/soga/routes.toml、补齐 geo 数据并重启 soco。"""
+    rp = Path(c['inst_dir']) / 'routes.toml'
+    kv('出站地区', '%s（%s:%d）' % (area['name'], area['domain'], area['port']))
+    kv('流媒体 UUID', user_uuid[:8] + '…' if len(user_uuid) > 10 else user_uuid)
+    kv('目标文件', str(rp))
+    kv('架构', '%s（amd64 / arm64 通用）' % (c['arch'] or arch()))
+    if not yes:
+        if not sys.stdin.isatty():
+            bad('非交互覆盖配置需要加 --yes：so-console routes setup --area "%s" --uuid <UUID> --yes' % area['name'])
+            return 2
+        if not confirm('确认写入 %s 并重启 soco 使流媒体分流生效？' % rp, default='y'):
+            warn('已取消')
+            return 0
+    if not is_root():
+        bad('写入 %s 与重启服务需要 root 权限' % rp)
+        return 2
+    lk = deploy_lock()
+    if lk is None:
+        bad('另一个 soco 操作正在执行（%s），请稍后再试' % DEPLOY_LOCK)
+        return 2
+    try:
+        tpl_url = '%s/nfu_sh/config/soga/routes.toml' % _routes_base()
+        good, tpl = _curl_fetch_text(tpl_url, max_time=30)
+        if not good:
+            bad('下载流媒体路由模板失败（%s）：%s' % (tpl_url, tpl.strip()[:120]))
+            return 1
+        rendered, rerr = render_routes_toml(tpl, user_uuid, area['domain'], area['port'], area_name=area['name'])
+        if rerr:
+            bad(rerr)
+            return 1
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        if rp.is_file():
+            bak = Path(str(rp) + '.bak.%s' % time.strftime('%Y%m%d%H%M%S'))
+            shutil.copy2(str(rp), str(bak))
+            try:
+                os.chmod(bak, 0o600)
+            except OSError:
+                pass
+            ok('已备份旧路由 → %s' % bak.name)
+        tmp = rp.with_name('.' + rp.name + '.tmp.%d' % os.getpid())
+        try:
+            tmp.write_text(rendered, encoding='utf-8')
+            os.chmod(tmp, 0o600)
+            os.replace(str(tmp), str(rp))
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        rules_n = len(re.findall(r'^\[\[routes\]\]', rendered, re.M))
+        ok('已写入 %s（%d 组规则，0600 权限）' % (rp, rules_n))
+        ensure_geo_files(c['inst_dir'])
+        state = {
+            'uuid': user_uuid,
+            'area_name': area['name'],
+            'domain': area['domain'],
+            'port': area['port'],
+            'cipher': area.get('cipher') or 'chacha20-ietf-poly1305',
+            'updated_at': time.strftime('%F %T'),
+        }
+        try:
+            routes_state_save(state)
+        except OSError as e:
+            warn('保存流媒体状态文件失败（不影响 routes.toml 生效）：%s' % e)
+        restarted = _restart_soco_for_routes(c)
+        if not restarted:
+            ok('流媒体配置已就绪：%s（%s:%d）；装好并启动 soco 后自动生效'
+               % (area['name'], area['domain'], area['port']))
+            return 0
+        loaded = _recent_routes_load_line(c['service'])
+        kv('本次加载状态', loaded)
+        if loaded != '-' and ('fail' in loaded.lower() or 'error' in loaded.lower()):
+            warn('soco 加载 routes.toml 出现错误，请执行 so-console logs 40 排查')
+            return 1
+        ok('流媒体分流已生效：%s（%s:%d）' % (area['name'], area['domain'], area['port']))
+        return 0
+    finally:
+        if hasattr(lk, 'close'):
+            try:
+                lk.close()
+            except OSError:
+                pass
+
+
+def _infer_area_from_routes_file(rp, st):
+    """当 state 仅有 area_name（如从 nfu 迁移）而缺 domain/port 时，从现有 routes.toml 提取首出站。"""
+    if st.get('domain') and st.get('port'):
+        return {'name': st.get('area_name') or st['domain'],
+                'domain': st['domain'], 'port': int(st['port']),
+                'cipher': st.get('cipher') or 'chacha20-ietf-poly1305'}
+    if not rp.is_file():
+        return None
+    t = rp.read_text(encoding='utf-8', errors='replace')
+    m = re.search(r'\[\[routes\.Outs\]\][^\[]*', t, re.S)
+    if not m:
+        return None
+    srv = re.search(r'server\s*=\s*"([^"]+)"', m.group(0))
+    prt = re.search(r'port\s*=\s*(\d+)', m.group(0))
+    if srv and prt:
+        return {'name': st.get('area_name') or srv.group(1),
+                'domain': srv.group(1), 'port': int(prt.group(1)),
+                'cipher': 'chacha20-ietf-poly1305'}
+    return None
+
+
 def cmd_routes(c, a):
-    """只读：分流由其它程序负责，这里只看。"""
+    """流媒体分流管理：一键配置/切换地区、设置 UUID、状态查看、规则明细、校验与停用（amd64/arm64 通用）。"""
     rp = Path(c['inst_dir']) / 'routes.toml'
     act = getattr(a, 'action', None) or 'status'
-    head('流媒体分流（只读）')
-    if not rp.is_file():
-        warn('没有 %s（分流交给其它程序时属正常）' % rp)
-        return 1
-    if act == 'validate':
-        rc, s = sh(['python3', '-c', 'import sys,tomllib;d=tomllib.load(open(sys.argv[1],"rb"));'
-                    'print("rules=%d" % len(d.get("routes",[])))', str(rp)])
-        if rc == 0:
-            ok(s.strip() or 'valid')
+    st = routes_state_load()
+
+    if act == 'setup':
+        head('流媒体分流 · 一键配置 / 切换地区')
+        svcs, err = fetch_routes_services()
+        if err:
+            bad(err)
+            return 1
+        area_arg = clean_input(getattr(a, 'area', None) or '')
+        if area_arg:
+            area = match_routes_area(svcs, area_arg)
+            if not area:
+                bad('找不到匹配地区：%s（可选：%s）' % (area_arg, ', '.join(s['name'] for s in svcs)))
+                return 2
         else:
-            # 以前把 python 的整段 traceback 原样贴给客户；只留最后一行 + 一句怎么办
-            tail = [ln for ln in s.strip().splitlines() if ln.strip()]
-            bad('toml 解析失败：%s' % (tail[-1][:160] if tail else 'invalid'))
-            warn('改回可用内容，或删掉 %s（分流交给其它程序时不需要它）' % rp)
-        return rc
-    t = rp.read_text(errors='replace')
+            if not sys.stdin.isatty():
+                bad('非交互模式需指定地区与 UUID：so-console routes setup --area TW --uuid <UUID> --yes')
+                return 2
+            items = [(str(i + 1), s['name'], '%-8s  %s:%d' % (s['name'], s['domain'], s['port']))
+                     for i, s in enumerate(svcs)]
+            cur_idx = next((str(i + 1) for i, s in enumerate(svcs)
+                            if s['name'] == st.get('area_name')), '1')
+            picked_name = ask_submenu('选择流媒体出站地区（实时列表）', items, default=cur_idx)
+            if not picked_name:
+                return 0
+            area = match_routes_area(svcs, picked_name)
+        uid_arg = clean_input(getattr(a, 'uuid', None) or '')
+        if uid_arg:
+            user_uuid, uerr = validate_routes_uuid(uid_arg)
+            if uerr:
+                bad(uerr)
+                return 2
+        else:
+            cur_uid = st.get('uuid') or ''
+            if not sys.stdin.isatty():
+                if not cur_uid:
+                    bad('非交互模式缺少 --uuid（且本地未保存历史 UUID）')
+                    return 2
+                user_uuid = cur_uid
+            else:
+                while True:
+                    if cur_uid:
+                        prompt_lbl = '流媒体 UUID（当前 %s…，直接回车沿用）' % cur_uid[:8]
+                        raw_u = ask(prompt_lbl, allow_empty=True)
+                        cand = raw_u or cur_uid
+                    else:
+                        cand = ask('请输入您的流媒体 UUID')
+                    user_uuid, uerr = validate_routes_uuid(cand)
+                    if uerr:
+                        warn(uerr)
+                        continue
+                    break
+        return _routes_apply(c, area, user_uuid, yes=bool(getattr(a, 'yes', False)))
+
+    if act == 'uuid':
+        head('流媒体分流 · 设置 / 修改 UUID')
+        if not is_root():
+            bad('修改流媒体 UUID 需要 root 权限（写入 %s）' % _routes_state_path())
+            return 2
+        uid_arg = clean_input(getattr(a, 'uuid', None) or '')
+        if uid_arg:
+            user_uuid, uerr = validate_routes_uuid(uid_arg)
+            if uerr:
+                bad(uerr)
+                return 2
+        else:
+            if not sys.stdin.isatty():
+                bad('非交互模式需指定 --uuid：so-console routes uuid --uuid <UUID>')
+                return 2
+            cur_uid = st.get('uuid') or ''
+            if cur_uid:
+                kv('当前 UUID', cur_uid[:8] + '…')
+            while True:
+                raw_u = ask('请输入新的流媒体 UUID')
+                user_uuid, uerr = validate_routes_uuid(raw_u)
+                if uerr:
+                    warn(uerr)
+                    continue
+                break
+        st['uuid'] = user_uuid
+        st['updated_at'] = time.strftime('%F %T')
+        try:
+            routes_state_save(st)
+        except OSError as e:
+            bad('保存流媒体 UUID 失败：%s' % e)
+            return 1
+        ok('已保存流媒体 UUID：%s…' % user_uuid[:8])
+        area = _infer_area_from_routes_file(rp, st)
+        if area and rp.is_file():
+            if getattr(a, 'yes', False) or (sys.stdin.isatty() and confirm('立即用新 UUID 刷新 %s 并重启 soco？' % rp, default='y')):
+                return _routes_apply(c, area, user_uuid, yes=True)
+        return 0
+
+    if act == 'disable':
+        head('流媒体分流 · 停用')
+        if not rp.is_file():
+            warn('当前未启用流媒体分流（%s 不存在）' % rp)
+            return 0
+        if not getattr(a, 'yes', False):
+            if not sys.stdin.isatty():
+                bad('非交互停用需要加 --yes：so-console routes disable --yes')
+                return 2
+            if not confirm('确认停用流媒体分流（备份并移除 %s 后重启 soco）？' % rp):
+                warn('已取消')
+                return 0
+        if not is_root():
+            bad('停用流媒体分流需要 root 权限')
+            return 2
+        lk = deploy_lock()
+        if lk is None:
+            bad('另一个 soco 操作正在执行（%s），请稍后再试' % DEPLOY_LOCK)
+            return 2
+        try:
+            bak = Path(str(rp) + '.disabled.%s' % time.strftime('%Y%m%d%H%M%S'))
+            shutil.copy2(str(rp), str(bak))
+            try:
+                os.chmod(bak, 0o600)
+            except OSError:
+                pass
+            rp.unlink(missing_ok=True)
+            ok('已备份至 %s 并移除 %s' % (bak.name, rp))
+            _restart_soco_for_routes(c)
+            return 0
+        finally:
+            if hasattr(lk, 'close'):
+                try:
+                    lk.close()
+                except OSError:
+                    pass
+
+    head('流媒体分流')
+    if st.get('area_name') or st.get('uuid'):
+        kv('已保存地区', '%s（%s:%s）' % (st.get('area_name', '-'), st.get('domain', '-'), st.get('port', '-')))
+        kv('已保存 UUID', (st['uuid'][:8] + '…') if st.get('uuid') else '未设置')
+    if not rp.is_file():
+        warn('当前未配置 %s（运行 so-console routes setup 或菜单选 11 → 1 一键配置）' % rp)
+        return 1
+    t = rp.read_text(encoding='utf-8', errors='replace')
+    if act == 'validate':
+        valid, detail = validate_routes_toml_text(t)
+        if valid:
+            ok(detail)
+            return 0
+        bad('toml 校验失败：%s' % detail)
+        warn('重新运行 so-console routes setup 可覆盖修复，或 routes disable 停用')
+        return 1
     kv('文件', str(rp))
-    kv('规则数', len(re.findall(r'^\[\[routes\]\]', t, re.M)))
+    kv('规则组数', len(re.findall(r'^\[\[routes\]\]', t, re.M)))
     m = re.search(r'\[\[routes\.Outs\]\][^\[]*', t, re.S)
     if m:
         srv = re.search(r'server\s*=\s*"([^"]+)"', m.group(0))
         prt = re.search(r'port\s*=\s*(\d+)', m.group(0))
         kv('首个出站', '%s:%s' % (srv.group(1) if srv else '?', prt.group(1) if prt else '?'))
+    geo_st = []
+    for gname, _ in GEO_FILES:
+        gp = Path(c['inst_dir']) / gname
+        geo_st.append('%s=%s' % (gname, human_size(gp) if gp.is_file() else '缺失'))
+    kv('Geo 数据库', '  '.join(geo_st))
     kv('加载状态', last_routes_line(c['service']))
     if act in ('show', 'list'):
-        for i, ln in enumerate(t.splitlines()):
-            if re.match(r'^\s*(name|pattern|server|port|protocol)\s*=', ln) and i < 400:
-                print('   ' + col(D, ln.strip()[:100]))
-    kv('提示', '本控制台只读；改写由 nfu / 其它程序 + routes-guard 负责')
+        for idx, chunk in enumerate(re.split(r'(?m)^\s*\[\[routes\.Outs\]\]', t)[1:], 1):
+            head_ln = chunk.splitlines()[0].strip() if chunk.splitlines() else ''
+            typ = re.search(r'^\s*type\s*=\s*"([^"]+)"', chunk, re.M)
+            srv = re.search(r'^\s*server\s*=\s*"([^"]+)"', chunk, re.M)
+            prt = re.search(r'^\s*port\s*=\s*(\d+)', chunk, re.M)
+            desc = '%s %s:%s' % (typ.group(1) if typ else '?',
+                                 srv.group(1) if srv else '-', prt.group(1) if prt else '-')
+            if typ and typ.group(1) == 'direct':
+                desc = 'direct（默认直连）'
+            print('   %s  %-34s %s' % (col(D, '#%02d' % idx), desc, col(D, head_ln[:40])))
+    kv('快捷操作', 'so-console routes setup（切换地区）｜ routes uuid（改 UUID）｜ routes disable（停用）')
     return 0
 
 
@@ -3366,7 +3914,7 @@ MENU = [
         ('10', 'verify', '指纹 / 适配层 / 单元'),
     ]),
     ('数据', [
-        ('11', 'routes', '流媒体分流（只读查看）'),
+        ('11', 'routes', '流媒体分流（一键配置 / 切换地区 / UUID / 校验 / 停用）'),
         ('12', 'backup', '备份（二进制 + 配置）'),
         ('13', 'rollback', '从备份回滚'),
         ('14', 'paths', '真实路径'),
@@ -3385,7 +3933,7 @@ NEEDS_ARG = {
     'service':   'service 参数（如 start / stop / restart / status，直接回车打开子菜单）: ',
     'logs':      'logs 参数（如 50 / soco-watchdog 40，直接回车打开子菜单）: ',
     'probe':     'probe 参数（如 3 / 10 / all，直接回车打开子菜单）: ',
-    'routes':    'routes 参数（如 status / show / validate，直接回车打开子菜单）: ',
+    'routes':    'routes 参数（如 setup / uuid / status / show / validate / disable，直接回车打开子菜单）: ',
     'backup':    'backup 参数（如 --keep 5，直接回车打开子菜单）: ',
     'rollback':  'rollback 备份文件路径（直接回车打开子菜单选择）: ',
     'conf':      'conf 参数（如 check / show / keys / get webapi_key，直接回车打开子菜单）: ',
@@ -3563,10 +4111,15 @@ def submenu_probe(_c):
 
 
 def submenu_routes(_c):
-    pick = ask_submenu('流媒体分流（只读查看）', [
-        ('1', 'status',   'status    查看分流摘要与加载状态'),
-        ('2', 'show',     'show      查看分流规则明细'),
-        ('3', 'validate', 'validate  校验 routes.toml 语法合法性'),
+    st = routes_state_load()
+    tag = ('当前：%s · UUID=%s…' % (st.get('area_name', '-'), st['uuid'][:8])) if st.get('uuid') else '未配置'
+    pick = ask_submenu('流媒体分流管理（%s）' % tag, [
+        ('1', 'setup',    'setup     一键配置 / 切换流媒体地区（选地区 + 填 UUID + 自动重启生效）'),
+        ('2', 'uuid',     'uuid      单独修改流媒体 UUID（并刷新路由）'),
+        ('3', 'status',   'status    查看分流摘要、Geo 数据库与 soco 加载状态'),
+        ('4', 'show',     'show      查看所有分流出站明细'),
+        ('5', 'validate', 'validate  校验 routes.toml 语法合法性'),
+        ('6', 'disable',  'disable   停用流媒体分流（备份移除 routes.toml + 重启）'),
     ], default='1')
     return [pick] if pick else None
 
@@ -3768,7 +4321,11 @@ def build_parser():
     pl.add_argument('lines', nargs='?')          # 不交给 argparse 转 int：否则非法值直接 SystemExit
 
     pr = sub.add_parser('routes', add_help=False)
-    pr.add_argument('action', nargs='?', default='status', choices=['status', 'show', 'validate'])
+    pr.add_argument('action', nargs='?', default='status',
+                    choices=['status', 'show', 'validate', 'setup', 'uuid', 'disable'])
+    pr.add_argument('--area', help='流媒体地区（如 TW / JP / HK / SG / US / KR / UK / TM）')
+    pr.add_argument('--uuid', help='流媒体解锁 UUID')
+    pr.add_argument('--yes', '-y', action='store_true', help='非交互确认')
 
     pb = sub.add_parser('rollback', add_help=False)
     pb.add_argument('file', nargs='?', help='备份文件（也可以写 --file）')
@@ -3803,7 +4360,7 @@ USAGE = """so-console %s · 一键部署与运维控制台
   日常：  status / service restart / logs / logs 50 / users
   验证：  probe 3 | probe all | gate | doctor | verify
   配置：  conf check（与原版 soga 模板比对）| conf show | conf keys | conf get <键名>
-  只读：  routes status | routes validate        （分流由其它程序负责）
+  流媒体：routes setup [--area TW --uuid <UUID> --yes] | routes uuid | routes status | show | validate | disable
   数据：  backup [--keep N] | rollback [--file <备份>] | paths
   卸载：  uninstall [--purge] [--yes]      （默认保留 /etc/soga 配置；--purge 连配置一起删）
   实例：  inst list | inst new <名字> … | inst restart <名字> | inst remove <名字> [--yes]

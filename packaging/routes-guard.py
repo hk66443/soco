@@ -23,6 +23,7 @@ from pathlib import Path
 
 ROUTES = Path('/etc/soga/routes.toml')
 MARK = '# soco-route-tw'
+MANAGED_MARK = '# soco-route-managed'
 LOG = Path('/var/log/soco-routes-guard.log')
 LOCK = Path('/var/lock/soco-routes-guard.lock')
 TW_SERVER = 'node-tw.nfdns.xyz'
@@ -170,6 +171,9 @@ def run():
     # nfu 是「wget 覆盖 + 3 次 sed」，期间会多次触发；这里最多重试 4 次等它写完
     for attempt in range(4):
         text = ROUTES.read_text(encoding='utf-8', errors='replace')
+        if MANAGED_MARK in text:
+            log('routes managed by so-console, skip TW override')
+            return 0
         if MARK in text:
             return 0                  # 幂等：已打过补丁
         if '{UUID}' in text or '{Out}' in text or '{OutPort}' in text:

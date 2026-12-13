@@ -246,12 +246,14 @@ journalctl -u soco --since '-30min' -o cat | grep -c 'auth failed'    # 期望 0
 ## 8. arm64 专属注意
 
 - 必须是 **variantE**（`sha256` 以 `549ef746…` 开头那一版）。用旧版或 `variantB` 会出现"认证过但不转发"的数据面问题。
-- **流媒体分流交给其它程序**（nfu / 你自己的路由器 / 面板侧规则）。本控制台**只读查看**，不写 `routes.toml`：
+- **流媒体分流一键配置（amd64 / arm64 通用）**：直接在控制台选 `11 routes → 1 setup` 或执行：
 
 ```bash
-/root/so/console/so-console routes            # 规则数 + 首个出站 + 最近一次加载结果
-/root/so/console/so-console routes show       # 再列若干条规则字段
-/root/so/console/so-console routes validate   # 只做 TOML 合法性检查（不动文件）
+so-console routes setup          # 交互选地区 + 填 UUID + 自动补齐 geoip/geosite + 重启 soco
+so-console routes status         # 查看地区、Geo 数据库与加载状态
+so-console routes show           # 列出所有出站规则
+so-console routes validate       # TOML 合法性检查
+so-console routes disable        # 备份移除 routes.toml 并重启恢复直连
 ```
 
 - 看到 `规则数 0` 或没有 `success` 行 = TOML 被写坏或被覆盖，恢复由你那条链路的工具负责。
