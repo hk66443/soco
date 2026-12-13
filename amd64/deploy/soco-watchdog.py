@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +33,7 @@ from pathlib import Path
 CONF_CANDIDATES = [Path('/etc/soga/soga.conf'), Path('/etc/soco/soco.conf')]
 SBOX = Path('/usr/local/soco/sing-box-probe')
 CFGPATH = Path('/usr/local/soco/watchdog-client.json')
+SBOX_ERR = Path('/var/tmp/soco-watchdog-sbox.err')
 LOG = Path('/var/log/soco-watchdog.log')
 SERVICE = 'soco.service'
 MARKER_PORT = 18089
@@ -84,12 +86,14 @@ def kv(path):
 
 def panel(conf, what):
     base = conf['webapi_url'].rstrip('/')
-    stype = conf.get('server_type', 'vless')
-    node_type = {'ss': 'shadowsocks', 'v2ray': 'vmess'}.get(stype, stype)
+    stype = (conf.get('server_type') or 'vless').lower()
+    node_type = {'ss': 'shadowsocks', 'v2ray': 'vmess', 'hysteria2': 'hysteria'}.get(stype, stype)
+    tok = urllib.parse.quote(conf['webapi_key'], safe='')
     url = '%s/api/v1/server/UniProxy/%s?node_id=%s&node_type=%s&token=%s' % (
-        base, what, conf['node_id'], node_type, conf['webapi_key'])
-    out = subprocess.run(['curl', '-sS', '--max-time', '20', url],
-                         capture_output=True, text=True, timeout=30)
+        base, what, conf['node_id'], node_type, tok)
+    out = subprocess.run(['curl', '-sS', '--connect-timeout', '8', '--max-time', '20',
+                          '--retry', '1', '--retry-delay', '1', url],
+                         capture_output=True, text=True, timeout=35)
     if out.returncode != 0:
         raise RuntimeError('panel fetch rc=%d %s' % (out.returncode, out.stderr.strip()[:120]))
     try:
@@ -114,15 +118,25 @@ def _transport(node):
 
 
 def build_cfg(conf, node, user, port):
+    """按 server_type 与面板配置生成 sing-box 配置；不支持或配置不完整时返回 (None, None)（绝不误杀健康节点）。"""
     stype = (conf.get('server_type') or 'vless').lower()
+    if not isinstance(node, dict) or not node.get('server_port') or not user.get('uuid'):
+        return None, None
     sport = int(node['server_port'])
     tls = node.get('tls_settings') or {}
-    sni = tls.get('server_name') or node.get('host') or ''
+    if not isinstance(tls, dict):
+        tls = {}
+    sni = tls.get('server_name') or node.get('server_name') or node.get('host') or conf.get('cert_domain') or ''
 
     if stype == 'ss':
-        cipher = node['cipher']
+        cipher = node.get('cipher')
+        if not cipher:
+            return None, None
         if cipher.startswith('2022-'):
-            uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:32]).decode()
+            if not node.get('server_key'):
+                return None, None
+            key_len = 16 if '128' in cipher else 32
+            uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:key_len]).decode()
             pw = node['server_key'] + ':' + uk
         else:
             pw = str(user['uuid'])
@@ -146,8 +160,45 @@ def build_cfg(conf, node, user, port):
         if tr:
             out['transport'] = tr
         key = 'vmess|%s|%s|%s' % (sport, user['uuid'], node.get('network') or '')
-    else:
-        if node.get('tls') == 1 and not tls.get('public_key'):
+    elif stype == 'anytls':
+        out = {'type': 'anytls', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'password': str(user['uuid']),
+               'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+        key = 'anytls|%s|%s|%s' % (sport, user['uuid'], sni)
+    elif stype in ('hysteria', 'hysteria2'):
+        ver = int(node.get('version') or 2)
+        if ver == 1:
+            out = {'type': 'hysteria', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'auth_str': str(user['uuid']),
+                   'up_mbps': int(node.get('up_mbps') or 100),
+                   'down_mbps': int(node.get('down_mbps') or 100),
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if node.get('obfs'):
+                out['obfs'] = str(node['obfs'])
+            key = 'hy1|%s|%s|%s|%s' % (sport, user['uuid'], sni, node.get('obfs') or '')
+        else:
+            out = {'type': 'hysteria2', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'password': str(user['uuid']),
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if int(node.get('up_mbps') or 0) > 0:
+                out['up_mbps'] = int(node['up_mbps'])
+            if int(node.get('down_mbps') or 0) > 0:
+                out['down_mbps'] = int(node['down_mbps'])
+            if node.get('obfs'):
+                out['obfs'] = {'type': str(node['obfs']),
+                               'password': str(node.get('obfs-password') or node.get('obfs_password') or '')}
+            key = 'hy2|%s|%s|%s|%s' % (sport, user['uuid'], sni, node.get('obfs') or '')
+    elif stype == 'vless':
+        if node.get('tls') == 0 and not tls.get('public_key'):
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid']}
+            if node.get('flow'):
+                out['flow'] = node['flow']
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+            key = 'vless-plain|%s|%s' % (sport, user['uuid'])
+        elif node.get('tls') == 1 and not tls.get('public_key'):
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
                    'server_port': sport, 'uuid': user['uuid'],
                    'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
@@ -158,6 +209,8 @@ def build_cfg(conf, node, user, port):
                 out['transport'] = tr
             key = 'vless-tls|%s|%s|%s' % (sport, user['uuid'], sni)
         else:
+            if not tls.get('public_key'):
+                return None, None
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
                    'server_port': sport, 'uuid': user['uuid'],
                    'flow': node.get('flow') or 'xtls-rprx-vision',
@@ -169,6 +222,8 @@ def build_cfg(conf, node, user, port):
                                        'short_id': tls.get('short_id') or ''}}}
             key = 'vless|%s|%s|%s|%s' % (sport, user['uuid'],
                                          tls.get('public_key'), tls.get('short_id'))
+    else:
+        return None, None
     cfg = {'log': {'level': 'error'},
            'inbounds': [{'type': 'socks', 'tag': 'in', 'listen': '127.0.0.1',
                          'listen_port': port}],
@@ -218,7 +273,7 @@ def restart(reason, extra=None):
 
 def probe_once(port=SOCKS_PORT):
     c = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
-                        '--max-time', '10', 'http://127.0.0.1:%d/' % MARKER_PORT],
+                        '--connect-timeout', '5', '--max-time', '10', 'http://127.0.0.1:%d/' % MARKER_PORT],
                        capture_output=True, text=True, timeout=20)
     return (c.returncode == 0 and c.stdout.strip() == 'M'), c
 
@@ -291,6 +346,8 @@ def main():
     restarts = 0
     storm = False
     logged_ok = False
+    logged_sbox_missing = False
+    logged_unsupported = False
     last_preempt = 0.0
     socks = pick_socks_port()
     if socks is None:
@@ -311,6 +368,13 @@ def main():
                      'action': 'skip'})
                 time.sleep(PROBE_EVERY)
                 continue
+            if not (SBOX.is_file() and os.access(str(SBOX), os.X_OK)):
+                if not logged_sbox_missing:
+                    log({'event': 'sbox_missing', 'sbox': str(SBOX), 'action': 'skip'})
+                    logged_sbox_missing = True
+                time.sleep(PROBE_EVERY)
+                continue
+            logged_sbox_missing = False
             up = soco_uptime()
             if up is not None and PREEMPT > 0 and up >= PREEMPT and (time.time() - last_preempt) > 60:
                 last_preempt = time.time()
@@ -331,6 +395,15 @@ def main():
                 continue
 
             cfg, key = build_cfg(conf, node, users[0], socks)
+            if cfg is None:
+                if not logged_unsupported:
+                    log({'event': 'probe_cfg_skipped', 'type': conf.get('server_type'),
+                         'action': 'skip', 'note': '协议不支持或面板 config 字段不完整，不触发重启'})
+                    logged_unsupported = True
+                time.sleep(PROBE_EVERY)
+                continue
+            logged_unsupported = False
+
             if client is None or client.poll() is not None or client_key != key:
                 if client is not None and client.poll() is None:
                     client.terminate()
@@ -340,13 +413,35 @@ def main():
                         client.kill()
                 CFGPATH.write_text(json.dumps(cfg), encoding='utf-8')
                 CFGPATH.chmod(0o600)
-                client = subprocess.Popen([str(SBOX), 'run', '-c', str(CFGPATH)],
-                                          stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL)
+                try:
+                    ef = SBOX_ERR.open('wb')
+                except OSError:
+                    ef = None
+                try:
+                    client = subprocess.Popen([str(SBOX), 'run', '-c', str(CFGPATH)],
+                                              stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL,
+                                              stderr=ef if ef is not None else subprocess.DEVNULL)
+                finally:
+                    if ef is not None:
+                        ef.close()
                 client_box[0] = client
                 client_key = key
                 time.sleep(3)
+
+            # 探针客户端自身启动失败时绝不能把健康 soco 判成故障去重启
+            if client.poll() is not None:
+                err_tail = ''
+                try:
+                    lines = SBOX_ERR.read_text(encoding='utf-8', errors='replace').strip().splitlines()
+                    err_tail = lines[-1][:160] if lines else ''
+                except OSError:
+                    pass
+                log({'event': 'sbox_exited', 'rc': client.returncode, 'err': err_tail,
+                     'type': conf.get('server_type'), 'action': 'skip'})
+                client_key = None
+                time.sleep(PROBE_EVERY)
+                continue
 
             ok, c = probe_once(socks)
             if ok:

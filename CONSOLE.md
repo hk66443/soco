@@ -1,12 +1,11 @@
-# CONSOLE · `so-console` 命令参考（v2.1）
+# CONSOLE · `so-console` 命令参考（v2.2）
 
 单文件、无第三方依赖（`python3` ≥ 3.8），amd64 / arm64 同一份。
-两种用法等价：**交互控制台**（不带参数）与**直接命令**（适合脚本化）。
+两种用法等价：**交互控制台**（不带参数）与**直接命令**（适合脚本化）。安装后会自动建立 `/usr/local/bin/so-console` 全局命令。
 
 ```bash
-/root/so/console/so-console                    # 进控制台
-/root/so/console/so-console status             # 一条命令
-ln -s /root/so/console/so-console /usr/local/bin/so-console   # 建议做软链
+so-console                    # 进控制台
+so-console status             # 一条命令
 ```
 
 ---
@@ -18,7 +17,7 @@ ln -s /root/so/console/so-console /usr/local/bin/so-console   # 建议做软链
 | **客户** | 节点 ID、协议、面板地址（`webapi_url`）、**面板通信密钥 `webapi_key`**（必须与面板一致，不能随机） |
 | **客户（TLS 协议时）** | 证书方式：`panel` / `self` / `file` / `http` / `dns`，见 [CONFIG.md](CONFIG.md) §3 |
 | **控制台自动** | `so**_key`（授权密钥，随机即可；本工程不校验）、目录、证书落盘、hosts、nft 规则、systemd 单元、端口探测、握手验证 |
-| **固定不可改** | `type=xboard` / `api=webapi` / `check_interval=60` / `submit_interval=60` / **`log_level=error`（只记错误日志）** |
+| **固定与默认** | `type=xboard` / `api=webapi` / `check_interval=60` / `submit_interval=60` / **默认 `log_level=info`（本地人数默认可读；极省磁盘可 `--log-level error`）** |
 
 > 配置文件是 `/etc/so**/so**.conf`（机场/主控信息都在这），真实路径用 `so-console paths` 看；
 > 多机场是 `/etc/so**/<实例名>.conf`。字段逐条说明见 [CONFIG.md](CONFIG.md) §2。
@@ -91,13 +90,13 @@ so-console install --node-id 12 --type ss --url https://panel.example.com --no-p
 ### 1.3 日志级别与本地人数（`--log-level`）
 
 ```bash
-so-console install ... --log-level info    # 写审计流水；`users` 才能拿本地人数和面板对照
-so-console install ... --log-level error   # 默认：只记错误、省磁盘；本地人数显示 '-'
+so-console install ... --log-level info    # 默认：写运行日志，`status`/`users` 可直接读本地人数与面板对照
+so-console install ... --log-level error   # 省磁盘模式：只记错误；本地人数显示不可读
 ```
 
 - 切级别要重启 soco（配置启动时读一次），约 10–20 s 掉线；
 - 控制台会把单元的 `LogLevelMax` 一起设好（`info` 时放开，否则 journal 侧过滤掉 INFO 行，照样读不到）；
-- 重装不会把客户选的 `info` 压回 `error`（`write_conf` 保留已有级别，显式 `--log-level` 才会改）；
+- 重装会保留客户已选的级别（显式 `--log-level` 才会改）；
 - 日志量实测约 1–3 KB/min/节点（60 s 一条 `current user num` 加连接级 INFO）。
 
 ---
@@ -136,8 +135,7 @@ so-console inst remove jp1                        # 停服 + 删配置（会二�
 | `users` | 本地日志里的 `current user num` vs 面板 `/UniProxy/user` 条数，并给出是否一致 |
 | `paths` | 真实路径（配置/二进制/实例/console.conf/端口/架构） |
 
-> **日志只记错误**：配置里固定 `log_level=error`，`journalctl` 里正常情况下不会有流量流水；
-> 只有认证失败、key 错误、启动/加载失败这类才会出现。想看会话细节临时调高即可（改完要重启）。
+> **默认 `log_level=info`**：默认可直接通过 `status` / `users` 查看本地用户数，`logs` 可见完整运行日志；若服务器磁盘极紧张，可加 `--log-level error` 重装为只记错误模式。
 
 ---
 
@@ -155,8 +153,7 @@ so-console inst remove jp1                        # 停服 + 删配置（会二�
 `probe` 的口径：从面板取参数 → 每个用户**单独**起一个客户端 → 走 `cdn-cgi/trace` 断言真实出网。
 **串行**，任何时刻最多 1 个客户端，不压生产。
 
-需要探测客户端 `sing-box-probe`（`install` 不会帮你下载，见 [DEPLOY.md](DEPLOY.md) §2.1）；
-`probe` 找不到它会直接提示，不会静默失败。
+探测客户端 `sing-box-probe` 会由 `install.sh` 与 `so-console install` / `probe` 自动下载安装（见 [DEPLOY.md](DEPLOY.md) §2.1），支持 `ss` / `vless` / `vmess` / `trojan` / `anytls` / `hysteria`（v1/v2）。
 
 > 只看端口/`nc -z` 会骗人：闸门打开时端口照样 LISTEN、认证也过，但**不转发**。
 

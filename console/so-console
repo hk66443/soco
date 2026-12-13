@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.1
+"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.2
 
 设计原则
-  · 客户只填三项：节点 ID、协议、面板地址；其余（端口/间隔/日志/单元/证书/闸门）全部固定。
-  · 节点密钥自动生成（随机），不需要客户提供；面板侧若已有值，可用 --webapi-key 覆盖。
+  · 客户只填四项：节点 ID、协议、面板地址、面板通信密钥；其余（端口/间隔/日志/单元/证书/闸门）自动处理。
   · **配置文件结构与原版 soga 2.18.1 模板逐行一致**（字段、顺序、注释分节全同）；
     install 是「合并写入」：客户在原版上已开的 dy_limit / redis_ip_limit / proxy_protocol
     等取值会保留，模板外的自定义键原样带走，不会被重装清掉。`conf check` 可审计差异。
-  · 日志默认只记错误（log_level=error），不刷审计流水；要看本地人数用 --log-level info。
+  · 日志默认 info（默认可直接查看本地用户数；需要极省磁盘时可用 --log-level error）。
+  · 证书 file 模式支持直接填证书目录（自动按域名/常见文件名匹配 cert 与 key）。
+  · 环境预检缺 nft / openssl / ss / libsoco 依赖库 或 缺 sing-box-probe 时自动补装；纯 IPv6 环境自动配置 NAT64/DNS64。
   · 流媒体分流由其它程序负责，本控制台只做「只读查看」。
   · install 幂等：重复执行 = 修复。
 
 两种用法
   so-console                     交互控制台
-  so-console install --node-id 12 --type ss --url https://panel.example.com
+  so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <密钥>
 """
 import argparse
 import json
@@ -22,13 +23,39 @@ import posixpath
 import re
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
-VERSION = '2.1'
+VERSION = '2.2'
+SINGBOX_VER = os.environ.get('SO_SINGBOX_VER', 'v1.14.9')
+DNS64_CANDIDATES = (
+    ('2001:67c:2b0::4', '2001:67c:2b0::6'),
+    ('2a00:1098:2b::1', '2a00:1098:2c::1'),
+    ('2a01:4f8:c2c:123f::1', '2a01:4f9:c010:3f02::1'),
+    ('2602:fc59:b0:64::64', ''),
+)
+GH_MIRRORS = (
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+    'https://ghproxy.net/',
+    'https://mirror.ghproxy.com/',
+)
+
+# su 非登录 shell 可能缺少 /usr/sbin，提前补进 PATH 避免 nft / ss / ldconfig 误报缺失
+if os.name == 'posix':
+    _cur_path = os.environ.get('PATH', '').split(':')
+    for _p in ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'):
+        if _p not in _cur_path:
+            _cur_path.append(_p)
+    os.environ['PATH'] = ':'.join(x for x in _cur_path if x)
+
 CFG = Path(os.environ.get('SO_CONSOLE_CONF', '/etc/so/console.conf'))
 try:                                    # never die on a cp936/latin console
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -45,17 +72,17 @@ DEF = {
     'port': '',
     'arch': '',
 }
-FIXED = {                               # 固定参数：客户不需要填，也不允许改
+FIXED = {                               # 固定参数：客户不需要填
     'type': 'xboard',
     'api': 'webapi',
     'check_interval': '60',
     'submit_interval': '60',
-    'log_level': 'error',
+    'log_level': 'info',
 }
 # 允许的日志级别：
-#   error（默认）— 只记错误，不刷审计流水、省磁盘；代价是本地人数读不到（没有 INFO 行）
-#   info         — 会写审计流水，`users` 才能拿本地人数与面板对照；磁盘占用随之上升
-LOG_LEVELS = ('error', 'info')
+#   info（默认） — 写运行日志与 `current user num`，`status`/`users` 默认直接可读本地人数
+#   error        — 只记错误，极省磁盘；代价是本地人数读不到（没有 INFO 行）
+LOG_LEVELS = ('info', 'error')
 PROTOS = {
     '1': ('ss', 'Shadowsocks 2022（无证书）'),
     '2': ('vless', 'VLESS（REALITY 由面板下发 / 或自备证书）'),
@@ -68,7 +95,7 @@ TLS_PROTOS = {'vmess', 'trojan', 'anytls', 'hysteria'}
 CERT_MODES = {
     '1': ('panel', '由面板下发证书（xboard 节点里配的 cert_config / 上传内容）'),
     '2': ('self', '本机自签（控制台自己生成 cert/key，最快能用）'),
-    '3': ('file', '已有证书文件（给你 cert 与 key 的路径）'),
+    '3': ('file', '已有证书文件或目录（支持只填目录自动识别 cert 与 key）'),
     '4': ('http', 'ACME HTTP-01（需要域名 + 80 端口，soga 自己申请）'),
     '5': ('dns', 'ACME DNS-01（需要域名 + dns_provider）'),
 }
@@ -154,12 +181,106 @@ def table(rows, headers):
         print('  ' + '  '.join(_pad(str(r[i]), widths[i]) for i in range(len(headers))))
 
 
-def ask(label, default=None, valid=None, hint='', allow_empty=False):
-    """问一个值。allow_empty=True 时回车直接返回空串（用于「留空 = 自动」的项）。"""
+# ── 输入清洗与边界规范化（防复制带空格/零宽字符/引号/漏前缀/尾斜杠）─────────
+_INVIS_RX = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2060\ufeff\r\n]+')
+_ANSI_RX = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]')
+
+
+def clean_input(raw, strip_quotes=True):
+    """清洗交互或命令行输入：去掉 ANSI 转义、零宽字符/BOM、全角空格、首尾空白及成对引号。"""
+    s = _ANSI_RX.sub('', str(raw or ''))
+    s = _INVIS_RX.sub('', s)
+    s = s.replace('\u3000', ' ').strip()
+    if strip_quotes and len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", '`'):
+        s = s[1:-1].strip()
+    return s
+
+
+def normalize_node_id(raw):
+    """节点 ID 清洗：去空白与误贴的 # 前缀，要求正整数。返回 (val, err)。"""
+    s = re.sub(r'\s+', '', clean_input(raw)).lstrip('#')
+    if not s or not s.isdigit() or int(s) <= 0:
+        return '', '节点 ID 必须是正整数（收到：%s）' % (raw or '(空)')
+    return str(int(s)), ''
+
+
+def normalize_url(raw):
+    """面板地址清洗：去空白、自动补 https://、修复重复协议头（https://https://）、去末尾斜杠。返回 (val, err)。"""
+    s = re.sub(r'\s+', '', clean_input(raw))
+    if not s:
+        return '', '面板地址不能为空'
+    # 修复常见误贴：https://https://panel.example.com 或 http://https://... 或 //panel.example.com
+    s = re.sub(r'^(?:https?://)+', lambda m: m.group(0).split('://')[-2].lower() + '://', s, flags=re.I)
+    if s.startswith('//'):
+        s = 'https:' + s
+    if not re.match(r'^https?://', s, re.I):
+        s = 'https://' + s
+    # 协议头小写，去末尾多余斜杠
+    scheme, _, rest = s.partition('://')
+    s = scheme.lower() + '://' + rest.rstrip('/')
+    parsed = urllib.parse.urlsplit(s)
+    host = (parsed.hostname or '').strip()
+    if not host or ('.' not in host and host != 'localhost' and ':' not in host):
+        return '', '面板地址格式不对（缺少有效域名或 IP）：%s' % s
+    return s, ''
+
+
+def normalize_domain(raw):
+    """域名 / SNI 清洗：去空白、自动剥离误贴的 http(s):// 与路径/端口、去尾点并转小写。返回 (val, err)。"""
+    s = re.sub(r'\s+', '', clean_input(raw))
+    if not s:
+        return '', '域名不能为空'
+    if '://' in s:
+        s = urllib.parse.urlsplit(s).netloc or s.split('://', 1)[1]
+    s = s.split('/', 1)[0].split('?', 1)[0]
+    if ':' in s and not s.startswith('['):
+        s = s.rsplit(':', 1)[0]
+    s = s.strip('.').lower()
+    if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+', s):
+        return '', '域名格式不对（例：node.example.com）：%s' % s
+    return s, ''
+
+
+def normalize_path(raw):
+    """文件路径/目录清洗：去首尾空白与引号、展开 ~、规范多余斜杠、支持相对路径转绝对路径。"""
+    s = clean_input(raw, strip_quotes=True)
+    if not s:
+        return ''
+    s = os.path.expanduser(s)
+    # 兼容 Windows/Unix 路径分隔符：POSIX 下折叠重复 //，去掉目录末尾 /（根 / 除外）
+    if os.name == 'posix':
+        s = re.sub(r'/+', '/', s)
+        if not s.startswith('/') and (s.startswith('./') or s.startswith('../') or os.path.exists(s)):
+            s = os.path.abspath(s)
+        if len(s) > 1:
+            s = s.rstrip('/')
+    else:
+        if len(s) > 1 and not s.endswith(':\\') and not s.endswith(':/'):
+            s = s.rstrip('/\\')
+    return s
+
+
+def normalize_key(raw):
+    """密钥清洗（webapi_key / soga_key）：去引号与所有误贴空白/换行。"""
+    return re.sub(r'\s+', '', clean_input(raw, strip_quotes=True))
+
+
+def normalize_inst_name(raw, main_stem='soga'):
+    """实例名清洗：去空白、转小写、校验合法字符与保留名。返回 (val, err)。"""
+    s = re.sub(r'\s+', '', clean_input(raw)).lower()
+    if not re.fullmatch(r'[a-z0-9_]{2,16}', s):
+        return '', '实例名只能是小写字母/数字/_，2–16 位：%s' % (s or '(空)')
+    if s in (main_stem, 'soga', 'soco', 'so', 'main'):
+        return '', '实例名不能是保留名/主配置名（%s）；换一个，例如 jp1' % s
+    return s, ''
+
+
+def ask(label, default=None, valid=None, hint='', allow_empty=False, transform=None):
+    """问一个值。自动清洗不可见字符与首尾空白；allow_empty=True 时回车直接返回空串。"""
     while True:
         tail = ' [%s]' % default if default else (' [回车=自动]' if allow_empty else '')
         try:
-            v = input('  %s%s: ' % (label, col(D, tail))).strip()
+            v = clean_input(input('  %s%s: ' % (label, col(D, tail))), strip_quotes=False)
         except (EOFError, KeyboardInterrupt):
             print()
             raise Cancelled()
@@ -168,6 +289,8 @@ def ask(label, default=None, valid=None, hint='', allow_empty=False):
             v = default
         if not v and allow_empty:
             return ''
+        if v and transform is not None:
+            v = transform(v)
         if v and (valid is None or re.fullmatch(valid, v)):
             return v
         if v:
@@ -176,7 +299,7 @@ def ask(label, default=None, valid=None, hint='', allow_empty=False):
 
 def confirm(label, default='n'):
     try:
-        v = input('  %s [%s]: ' % (label, 'Y/n' if default == 'y' else 'y/N')).strip().lower()
+        v = clean_input(input('  %s [%s]: ' % (label, 'Y/n' if default == 'y' else 'y/N'))).lower()
     except (EOFError, KeyboardInterrupt):
         print()
         raise Cancelled()
@@ -224,6 +347,9 @@ def deploy_lock():
     """
     try:
         import fcntl
+    except ImportError:
+        return True                            # 没有 fcntl（非 Linux）就不拦
+    try:
         f = open(DEPLOY_LOCK, 'w')
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -231,8 +357,8 @@ def deploy_lock():
             f.close()
             return None
         return f
-    except Exception:
-        return None                            # 没有 fcntl（非 Linux）就不拦
+    except OSError:
+        return None
 
 
 def out(cmd):
@@ -376,19 +502,29 @@ def _user_num_from_logfiles(svc='soco'):
     return None, None, None
 
 
-def last_user_num(svc, with_src=False):
-    """本地用户数：journal（log_level=info 时）→ 文件日志兜底 → '-'。
+def last_user_num(svc, with_src=False, conf_path=None):
+    """本地用户数：journal（current user num / adapter）→ 文件日志兜底 → 状态化提示。
 
     with_src=True 时返回 (人数, 来源说明)。
     """
-    nums = re.findall(r'current user num:\s*(\d+)', journal(svc, '-20min'))
+    if svc_state(svc) != 'active':
+        return ('-', '服务未运行') if with_src else '-'
+    jlog = journal(svc, '-20min')
+    nums = re.findall(r'current user num:\s*(\d+)', jlog)
     if nums:
         return (nums[-1], 'journal（实时）') if with_src else nums[-1]
+    anums = re.findall(r'\[soco\]\s+users=(\d+)', jlog)
+    if anums:
+        return (anums[-1], 'adapter（实时）') if with_src else anums[-1]
     n, f, mt = _user_num_from_logfiles(svc)
     if n:
         return (n, '日志文件 %s 里 %s 的值' % (f, mt)) if with_src else n
-    return ('-', '不可读：log_level=error 不写 INFO 行，要看人数把 log_level 设为 info') \
-        if with_src else '-'
+    lvl = level_of(conf_path or DEF['conf'])
+    if lvl == 'error':
+        msg = '不可读：当前 log_level=error，用 --log-level info 重装后可读'
+    else:
+        msg = '等待首次同步（启动后约 60s 内更新）'
+    return ('-', msg) if with_src else '-'
 
 
 def last_routes_line(svc):
@@ -446,13 +582,32 @@ def elf_machine(path):
 ARCH_EM = {'amd64': 62, 'arm64': 183}
 
 
+def _singbox_version_ok(path):
+    """检查 sing-box 是否可执行且版本 >= 1.12（支持 anytls）。"""
+    rc, s = sh([str(path), 'version'], timeout=10)
+    if rc != 0:
+        return False
+    m = re.search(r'(\d+)\.(\d+)', s)
+    return bool(m and (int(m.group(1)), int(m.group(2))) >= (1, 12))
+
+
 def probe_client(c):
-    """sing-box 客户端（真实握手探测用），仓库不含这个二进制。"""
+    """sing-box 客户端（真实握手探测用）。"""
+    want = ARCH_EM.get(arch())
     for p in (Path(c['bin_dir']) / 'sing-box-probe', Path(c['bin_dir']) / 'sing-box',
               Path(c['pkg']) / 'bin' / 'sing-box-probe', Path('/tmp/sing-box')):
-        if p.is_file() and os.access(str(p), os.X_OK):
-            return p
+        if not (p.is_file() and os.access(str(p), os.X_OK)):
+            continue
+        em = elf_machine(p)
+        if em and want and em != want:
+            continue
+        return p
     return None
+
+
+def _node_type_map(st):
+    return {'ss': 'shadowsocks', 'v2ray': 'vmess', 'hysteria2': 'hysteria'}.get(
+        (st or 'vless').lower(), (st or 'vless').lower())
 
 
 def panel_users(c):
@@ -463,10 +618,12 @@ def panel_users(c):
     url, nid, key = key_of(conf, 'webapi_url'), key_of(conf, 'node_id'), key_of(conf, 'webapi_key')
     if not (url and nid and key):
         return None
-    st = key_of(conf, 'server_type', 'vless')
-    nt = {'ss': 'shadowsocks', 'vless': 'vless', 'vmess': 'vmess'}.get(st, st)
-    rc, s = sh(['curl', '-sS', '--max-time', '20', '%s/api/v1/server/UniProxy/user'
-                '?node_id=%s&node_type=%s&token=%s' % (url, nid, nt, key)])
+    nt = _node_type_map(key_of(conf, 'server_type', 'vless'))
+    tok = urllib.parse.quote(key, safe='')
+    rc, s = sh(['curl', '-sS', '--connect-timeout', '8', '--max-time', '20',
+                '--retry', '1', '--retry-delay', '1',
+                '%s/api/v1/server/UniProxy/user?node_id=%s&node_type=%s&token=%s'
+                % (url.rstrip('/'), nid, nt, tok)], timeout=45)
     try:
         return len(json.loads(s)['users'])
     except Exception:
@@ -485,10 +642,12 @@ def panel_config(conf_path):
     url, nid, key = key_of(conf, 'webapi_url'), key_of(conf, 'node_id'), key_of(conf, 'webapi_key')
     if not (url and nid and key):
         return None
-    st = key_of(conf, 'server_type', 'vless')
-    nt = {'ss': 'shadowsocks', 'vless': 'vless', 'vmess': 'vmess'}.get(st, st)
-    rc, s = sh(['curl', '-sS', '--max-time', '20', '%s/api/v1/server/UniProxy/config'
-                '?node_id=%s&node_type=%s&token=%s' % (url.rstrip('/'), nid, nt, key)], timeout=45)
+    nt = _node_type_map(key_of(conf, 'server_type', 'vless'))
+    tok = urllib.parse.quote(key, safe='')
+    rc, s = sh(['curl', '-sS', '--connect-timeout', '8', '--max-time', '20',
+                '--retry', '1', '--retry-delay', '1',
+                '%s/api/v1/server/UniProxy/config?node_id=%s&node_type=%s&token=%s'
+                % (url.rstrip('/'), nid, nt, tok)], timeout=45)
     if rc != 0:
         return None
     try:
@@ -496,6 +655,155 @@ def panel_config(conf_path):
         return d if isinstance(d, dict) else None
     except Exception:
         return None
+
+
+def parse_ss_ports(ss_output, pid=None):
+    """从 ss 输出里提取本地监听端口列表（兼容 TCP/UDP、IPv4/IPv6、任意 1–65535 端口，含 443）。
+
+    ss -lntu / ss -lntup 的列顺序：
+      Netid State Recv-Q Send-Q Local_Address:Port Peer_Address:Port [Process]
+    ss -lnt（无 Netid 列）的列顺序：
+      State Recv-Q Send-Q Local_Address:Port Peer_Address:Port
+    """
+    ports = []
+    pid_tag = ('pid=%s,' % pid) if pid not in (None, '', '0') else None
+    pid_tag2 = ('pid=%s)' % pid) if pid not in (None, '', '0') else None
+    for ln in (ss_output or '').splitlines():
+        s = ln.strip()
+        if not s or s.startswith(('State', 'Netid')):
+            continue
+        if pid_tag and (pid_tag not in s and pid_tag2 not in s):
+            continue
+        cols = s.split()
+        if len(cols) < 4:
+            continue
+        # 带 Netid（tcp/udp）时 Local Address 在第 5 列（下标 4）；无 Netid 时在第 4 列（下标 3）
+        local = cols[4] if cols[0] in ('tcp', 'udp', 'raw', 'sctp') and len(cols) >= 5 else cols[3]
+        if ':' not in local:
+            continue
+        p = local.rsplit(':', 1)[-1]
+        if p.isdigit():
+            pn = int(p)
+            if 1 <= pn <= 65535 and p not in ports:
+                ports.append(p)
+    return ports
+
+
+def port_listening(port, ss_output=None, proto='both'):
+    """精确判断某端口是否在监听（不会把 :443 误匹配成 :4430；默认 TCP+UDP，兼容 Hysteria）。"""
+    if not port:
+        return False
+    p = str(port).strip()
+    if ss_output is None:
+        flag = '-lnt' if proto == 'tcp' else ('-lnu' if proto == 'udp' else '-lntu')
+        ss_output = out(['ss', flag])
+    return p in parse_ss_ports(ss_output)
+
+
+def parse_port_owners(ss_output, port):
+    """从 `ss -lntup` 输出里找出占用指定端口的进程列表：[(proc_name, pid), ...]。"""
+    target = str(port or '').strip()
+    if not target:
+        return []
+    owners = []
+    seen = set()
+    for ln in (ss_output or '').splitlines():
+        s = ln.strip()
+        if not s or s.startswith(('State', 'Netid')):
+            continue
+        cols = s.split()
+        if len(cols) < 4:
+            continue
+        local = cols[4] if cols[0] in ('tcp', 'udp', 'raw', 'sctp') and len(cols) >= 5 else cols[3]
+        if ':' not in local or local.rsplit(':', 1)[-1] != target:
+            continue
+        hits = re.findall(r'\("([^"]+)",pid=(\d+)', s)
+        if hits:
+            for pname, pid in hits:
+                if (pname, pid) not in seen:
+                    seen.add((pname, pid))
+                    owners.append((pname, pid))
+        elif ('unknown', '') not in seen:
+            seen.add(('unknown', ''))
+            owners.append(('unknown', ''))
+    return owners
+
+
+def port_conflict(port, ignore_pids=None, ss_output=None):
+    """返回占用 port 且不在 ignore_pids 中的冲突进程列表 [(proc_name, pid), ...]。"""
+    ignore = {str(x) for x in (ignore_pids or ()) if str(x) not in ('', '0', 'None')}
+    if ss_output is None:
+        ss_output = out(['ss', '-lntup'])
+    return [(pn, pid) for pn, pid in parse_port_owners(ss_output, port) if pid not in ignore]
+
+
+def hosts_has_all(hosts_text, hosts, ip='127.0.0.1'):
+    """严格判断 hosts 文本中是否所有目标域名都存在有效（非注释）的 ip 映射。"""
+    active = {}
+    for ln in (hosts_text or '').splitlines():
+        body = ln.split('#', 1)[0].strip()
+        if not body:
+            continue
+        fields = body.split()
+        if len(fields) >= 2:
+            addr = fields[0]
+            for h in fields[1:]:
+                active.setdefault(h.lower(), set()).add(addr)
+    return all(ip in active.get(h.lower(), set()) for h in hosts)
+
+
+def ensure_hosts_entries(path, hosts, ip='127.0.0.1'):
+    """幂等写入 /etc/hosts：去重、修正错误 IP、忽略注释假命中、原子写回。返回 (added, deduped)。"""
+    p = Path(path)
+    orig = p.read_text(encoding='utf-8', errors='replace') if p.is_file() else ''
+    host_set = {h.lower() for h in hosts}
+    kept = []
+    seen_ok = set()
+    removed = 0
+    for ln in orig.splitlines():
+        body = ln.split('#', 1)[0].strip()
+        fields = body.split()
+        if len(fields) >= 2:
+            matched = [h.lower() for h in fields[1:] if h.lower() in host_set]
+            if matched:
+                others = [h for h in fields[1:] if h.lower() not in host_set]
+                if others:
+                    # 同一行混写了其它主机名（如 localhost）：保留其它主机名，只剥离本项目域名
+                    kept.append('%s %s' % (fields[0], ' '.join(others)))
+                    removed += 1
+                elif fields[0] == ip and len(fields) == 2 and matched[0] not in seen_ok:
+                    seen_ok.add(matched[0])
+                    kept.append(ln)
+                else:
+                    removed += 1
+                continue
+        kept.append(ln)
+    added = 0
+    for h in hosts:
+        if h.lower() not in seen_ok:
+            kept.append('%s %s' % (ip, h))
+            seen_ok.add(h.lower())
+            added += 1
+    new_text = ('\n'.join(kept) + '\n') if kept else ''
+    if new_text != orig:
+        tmp = p.with_name('.' + p.name + '.so-tmp')
+        tmp.write_text(new_text, encoding='utf-8')
+        try:
+            os.chmod(tmp, p.stat().st_mode & 0o7777 if p.exists() else 0o644)
+        except OSError:
+            pass
+        try:
+            os.replace(str(tmp), str(p))
+        except OSError:
+            # 容器挂卷的 /etc/hosts 不支持 rename，退回直接覆写
+            tmp.unlink(missing_ok=True)
+            p.write_text(new_text, encoding='utf-8')
+    return added, removed
+
+
+def nft_redir_ok():
+    """精确检查本项目专用链 ip nat redir 里是否存在 38443 转发规则。"""
+    return '38443' in out(['nft', 'list', 'chain', 'ip', 'nat', 'redir'])
 
 
 def det_port(c):
@@ -510,23 +818,19 @@ def det_port(c):
                        conf.read_text(errors='replace'), re.M)
         if m:
             return m[0]
-    for p in re.findall(r':(\d{4,5})\s', out(['ss', '-lnt'])):
+    for p in parse_ss_ports(out(['ss', '-lntu'])):
         if p in ('49989', '49999'):
             return p
     return ''
 
 
 def port_of_service(svc):
-    """业务端口：按主进程 PID 反查监听套接字（比读配置可靠）。"""
+    """业务端口：按主进程 PID 反查监听套接字（支持 TCP/UDP 与任意 1–65535 端口，含 443）。"""
     pid = main_pid(svc)
     if pid in ('', '0'):
         return ''
-    for ln in out(['ss', '-lntup']).splitlines():
-        if 'pid=%s,' % pid in ln:
-            m = re.search(r':(\d{4,5})\s', ln)
-            if m:
-                return m.group(1)
-    return ''
+    ports = parse_ss_ports(out(['ss', '-lntup']), pid=pid)
+    return ports[0] if ports else ''
 
 
 def human_size(path):
@@ -565,7 +869,7 @@ def reuse_or_new_soga_key(a, conf_path):
     以前每次 install 都随机生成一个：同一台机器重跑一次修复就换掉授权密钥，
     面板侧若也跟着存了这串（部分机场会比对），修一次就断一次。
     """
-    v = (getattr(a, 'soga_key', None) or '').strip()
+    v = normalize_key(getattr(a, 'soga_key', None) or '')
     if v:
         return v, 'cli'
     old = key_of(conf_path, 'soga_key') if Path(conf_path).is_file() else ''
@@ -640,7 +944,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh -c "nft list table ip nat >/dev/null 2>&1 || nft add table ip nat"
 ExecStart=/bin/sh -c "nft list chain ip nat redir >/dev/null 2>&1 || nft add chain ip nat redir '{{ type nat hook output priority 100; policy accept; }}'"
-ExecStart=/bin/sh -c "nft list chain ip nat redir | grep -q 38443 || nft add rule ip nat redir ip daddr 127.0.0.1 tcp dport 443 dnat to 127.0.0.1:38443"
+ExecStart=/bin/sh -c "nft flush chain ip nat redir && nft add rule ip nat redir ip daddr 127.0.0.1 tcp dport 443 dnat to 127.0.0.1:38443"
 
 [Install]
 WantedBy=multi-user.target
@@ -780,11 +1084,11 @@ def conf_template_keys():
 
 
 def parse_conf(path):
-    """读 KEY=VALUE 配置（忽略注释与空行）。"""
+    """读 KEY=VALUE 配置（忽略注释与空行，清理 BOM/零宽字符）。"""
     d = {}
     try:
         for ln in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
-            s = ln.strip()
+            s = _INVIS_RX.sub('', ln).strip()
             if not s or s.startswith('#') or '=' not in s:
                 continue
             k, v = s.split('=', 1)
@@ -795,7 +1099,7 @@ def parse_conf(path):
 
 
 def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='main', merge=True,
-               log_level=None):
+               log_level=None, extra_kv=None):
     """写主控/机场配置文件：**结构与原版 soga 2.18.1 模板逐行一致**。
 
     key      = webapi_key（面板通信密钥，必须与面板一致，客户填）
@@ -803,6 +1107,7 @@ def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='m
     cert     = {'mode','domain','cert_file','key_file','dns_provider'}；非 TLS 或 panel 模式时可为空
     merge    = 文件已存在时保留客户的既有配置：可选键（dy_limit/redis_ip_limit/…）沿用旧值，
                模板之外的键原样追加到末尾 —— 客户在原版 soga 上开过的功能不会因为重装丢失
+    extra_kv = 额外写入的模板外键值（如多实例私有日志/缓存隔离目录）
     """
     path = Path(path)
     vals = dict(CONF_OPTIONAL)
@@ -825,24 +1130,29 @@ def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='m
                      'key_file': cert.get('key_file') or '',
                      'dns_provider': cert.get('dns_provider') or ''})
 
-    extras = []
+    extras_map = {}
+    tkeys = set(conf_template_keys())
     if merge and path.is_file():
         old = parse_conf(path)
-        tkeys = set(conf_template_keys())
         for k in CONF_OPTIONAL:                 # 客户已开的功能：保留原值
             if old.get(k, '') != '':
                 vals[k] = old[k]
         if log_level not in LOG_LEVELS:
-            # 没显式指定就沿用客户已选的级别：info 不会被一次重装静默压回 error
+            # 没显式指定就沿用客户已选的级别：不会在一次重装里静默改掉
             if old.get('log_level', '') in LOG_LEVELS:
                 vals['log_level'] = old['log_level']
         for k, v in old.items():                # 模板之外的键：原样带走
             if k not in tkeys and k not in CONF_MANAGED:
-                extras.append('%s=%s' % (k, v))
+                extras_map[k] = v
+    if extra_kv:
+        for k, v in extra_kv.items():
+            if k not in tkeys and k not in CONF_MANAGED:
+                extras_map[k] = v
+    extras = ['%s=%s' % (k, v) for k, v in extras_map.items()]
 
     body = SOGA_CONF_TEMPLATE.format(**vals)
     if extras:
-        body += ('\n# 以下键不在原版模板里（沿用你原有配置，install 不会丢）\n'
+        body += ('\n# 以下键不在原版模板里（沿用你原有配置或实例隔离目录，install 不会丢）\n'
                  + '\n'.join(extras) + '\n')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding='utf-8')
@@ -850,21 +1160,495 @@ def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='m
     return path
 
 
+def _classify_pem_file(path):
+    """按文件名与 PEM 头识别文件角色：'cert' / 'key' / 'both' / None。"""
+    p = Path(path)
+    name = p.name.lower()
+    if name.startswith('.') or '.bak.' in name:
+        return None
+    has_cert_hdr = has_key_hdr = False
+    try:
+        head_txt = p.read_bytes()[:4096].decode('ascii', errors='ignore')
+        has_cert_hdr = 'BEGIN CERTIFICATE' in head_txt
+        has_key_hdr = bool(re.search(r'BEGIN [A-Z0-9 ]*PRIVATE KEY', head_txt))
+    except OSError:
+        pass
+    if has_cert_hdr and has_key_hdr:
+        return 'both'
+    if has_key_hdr:
+        return 'key'
+    if has_cert_hdr:
+        return 'cert'
+    ext = p.suffix.lower()
+    if ext in ('.key',):
+        return 'key'
+    if ext in ('.crt', '.cer'):
+        return 'cert'
+    if ext == '.pem':
+        if any(tok in name for tok in ('privkey', 'private', 'key')):
+            return 'key'
+        return 'cert'
+    return None
+
+
+def _cert_dir_scan(directory, domain=''):
+    """在目录中自动查找 (cert_file, key_file, err_msg)。
+
+    匹配优先级：
+      1. 与 domain 精确匹配（如 vowa88.top.crt + vowa88.top.key）；
+      2. 通配/父域匹配（如 domain=a.vowa88.top 命中 vowa88.top.crt 或 _.vowa88.top.crt）；
+      3. 常见标准名（fullchain.pem/cert.pem/server.crt + privkey.pem/key.pem/server.key）；
+      4. 目录内唯一的同前缀配对（如 foo.crt + foo.key）；
+      5. 目录内唯一的一份证书文件 + 唯一的一份私钥文件。
+    """
+    d = Path(directory)
+    if not d.is_dir():
+        return '', '', '证书目录不存在：%s' % d
+    files = sorted(f for f in d.iterdir() if f.is_file())
+    certs, keys = [], []
+    for f in files:
+        kind = _classify_pem_file(f)
+        if kind == 'cert':
+            certs.append(f)
+        elif kind == 'key':
+            keys.append(f)
+        elif kind == 'both':
+            certs.append(f)
+            keys.append(f)
+
+    if not certs or not keys:
+        found = ', '.join(f.name for f in files[:12]) or '(空目录)'
+        miss = []
+        if not certs:
+            miss.append('证书(.crt/.pem/.cer)')
+        if not keys:
+            miss.append('私钥(.key/privkey.pem)')
+        return '', '', '目录 %s 中未找到%s（现有文件：%s）' % (d, '与'.join(miss), found)
+
+    dom = (domain or '').strip().lower().lstrip('*.')
+    parent_dom = dom.split('.', 1)[1] if dom.count('.') >= 2 else ''
+
+    def _stem_of(p):
+        n = p.name.lower()
+        for suf in ('.fullchain.pem', '.privkey.pem', '.fullchain.crt', '.key.pem',
+                    '.crt', '.cer', '.pem', '.key'):
+            if n.endswith(suf):
+                return n[:-len(suf)]
+        return p.stem.lower()
+
+    def _matches_dom(p, target):
+        if not target:
+            return False
+        n = p.name.lower()
+        st = _stem_of(p).lstrip('_.').lstrip('*.')
+        return st == target or n.startswith(target + '.') or n.startswith('_.' + target + '.') \
+            or target in n
+
+    # 1) 精确域名匹配  2) 父域通配匹配
+    for target in (dom, parent_dom):
+        if not target:
+            continue
+        mc = [f for f in certs if _matches_dom(f, target)]
+        mk = [f for f in keys if _matches_dom(f, target)]
+        if mc and mk:
+            # 优先 fullchain，其次精确 <target>.crt/.pem
+            mc.sort(key=lambda f: (0 if 'fullchain' in f.name.lower() else 1,
+                                   0 if _stem_of(f) == target else 1, f.name))
+            mk.sort(key=lambda f: (0 if _stem_of(f) == target else 1, f.name))
+            return str(mc[0]), str(mk[0]), ''
+
+    # 3) 常见标准名
+    std_c = ('fullchain.pem', 'fullchain.crt', 'cert.pem', 'certificate.crt', 'server.crt', 'server.pem')
+    std_k = ('privkey.pem', 'key.pem', 'private.key', 'server.key', 'privkey.key')
+    sc = [f for name in std_c for f in certs if f.name.lower() == name]
+    sk = [f for name in std_k for f in keys if f.name.lower() == name]
+    if sc and sk:
+        return str(sc[0]), str(sk[0]), ''
+
+    # 4) 唯一同前缀配对
+    pairs = []
+    key_by_stem = {}
+    for k in keys:
+        key_by_stem.setdefault(_stem_of(k), []).append(k)
+    for c in certs:
+        st = _stem_of(c)
+        if st in key_by_stem:
+            pairs.append((c, key_by_stem[st][0]))
+    if len(pairs) == 1:
+        return str(pairs[0][0]), str(pairs[0][1]), ''
+
+    # 5) 目录内各只有 1 个证书 + 1 个私钥
+    if len(certs) == 1 and len(keys) == 1:
+        return str(certs[0]), str(keys[0]), ''
+
+    return '', '', ('目录 %s 中存在多组证书（%s），请指定具体文件路径或填写对应域名（SNI）'
+                    % (d, ', '.join(f.name for f in (certs + keys)[:8])))
+
+
+def resolve_cert_files(cert_input, key_input='', domain=''):
+    """解析手动证书路径：自动清洗空格/引号/尾斜杠，支持填具体文件，也支持只填目录（如 /etc/soga3/）。
+
+    返回 (cert_file, key_file, err_msg)；成功时 err_msg == ''。
+    """
+    ci = normalize_path(cert_input)
+    ki = normalize_path(key_input)
+    if domain:
+        d_norm, d_err = normalize_domain(domain)
+        if not d_err:
+            domain = d_norm
+    if not ci:
+        return '', '', '未提供证书路径或目录'
+    cp = Path(ci)
+    if cp.is_dir():
+        cf, kf, err = _cert_dir_scan(cp, domain=domain)
+        if err:
+            return '', '', err
+        if ki:
+            kp = Path(ki)
+            if kp.is_file():
+                return cf, str(kp), ''
+            if kp.is_dir():
+                if kp.resolve() == cp.resolve():
+                    return cf, kf, ''
+                _cf2, kf2, err2 = _cert_dir_scan(kp, domain=domain)
+                if err2 and not kf2:
+                    return '', '', err2
+                return cf, kf2 or kf, ''
+            return '', '', '私钥文件不存在：%s' % ki
+        return cf, kf, ''
+
+    if not cp.is_file():
+        return '', '', '证书文件或目录不存在：%s' % ci
+
+    # cert_input 是具体文件
+    if not ki:
+        # 未填 key_input 时尝试在同目录按同前缀/域名自动找私钥
+        _cf2, kf2, _err = _cert_dir_scan(cp.parent, domain=domain or cp.stem)
+        if kf2 and Path(kf2).is_file():
+            return str(cp), kf2, ''
+        return '', '', '缺少私钥路径（--cert-key），且在 %s 下未自动找到匹配私钥' % cp.parent
+
+    kp = Path(ki)
+    if kp.is_dir():
+        _cf2, kf2, err2 = _cert_dir_scan(kp, domain=domain or cp.stem)
+        if not kf2:
+            return '', '', err2 or ('目录 %s 中未找到私钥' % kp)
+        return str(cp), kf2, ''
+    if not kp.is_file():
+        return '', '', '私钥文件不存在：%s' % ki
+    return str(cp), str(kp), ''
+
+
 def self_cert(cert_dir, domain):
-    """生成自签证书（10 年），返回 (cert_file, key_file)。"""
+    """生成自签证书（10 年），返回 (cert_file, key_file)。域名变化时自动重新签发。"""
     cert_dir = Path(cert_dir)
     cert_dir.mkdir(parents=True, exist_ok=True)
     crt, key = cert_dir / 'cert.pem', cert_dir / 'key.pem'
+    want_cn = (domain or 'localhost').strip()
     if crt.is_file() and key.is_file():
-        return str(crt), str(key)
+        rc_sub, sub = sh(['openssl', 'x509', '-in', str(crt), '-noout', '-subject'], timeout=15)
+        if rc_sub == 0 and ('CN = %s' % want_cn in sub or 'CN=%s' % want_cn in sub):
+            return str(crt), str(key)
     rc, s = sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
                 '-keyout', str(key), '-out', str(crt),
-                '-subj', '/CN=%s' % (domain or 'localhost'),
-                '-addext', 'subjectAltName=DNS:%s' % (domain or 'localhost')])
+                '-subj', '/CN=%s' % want_cn,
+                '-addext', 'subjectAltName=DNS:%s' % want_cn])
     if rc != 0:
         raise RuntimeError('生成自签证书失败: %s' % s[:120])
     os.chmod(key, 0o600)
     return str(crt), str(key)
+
+
+# ── 纯 IPv6 / NAT64 / 自动补装系统依赖与 sing-box-probe ─────────────────────
+def _dns64_query(ns, host='github.com', timeout=3.0):
+    """向指定 IPv6 DNS64 服务器发 AAAA 查询，返回合成的 IPv6 字符串或 ''。"""
+    try:
+        labels = b''.join(bytes([len(p)]) + p.encode('ascii') for p in host.rstrip('.').split('.')) + b'\x00'
+        q = struct.pack('!HHHHHH', 0x534f, 0x0100, 1, 0, 0, 0) + labels + struct.pack('!HH', 28, 1)
+        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            s.sendto(q, (ns, 53))
+            resp, _ = s.recvfrom(2048)
+        finally:
+            s.close()
+        if len(resp) < 12:
+            return ''
+        qd, an = struct.unpack('!HH', resp[4:8])
+
+        def _skip(buf, pos):
+            for _ in range(64):
+                if pos >= len(buf):
+                    return len(buf)
+                ln = buf[pos]
+                if ln == 0:
+                    return pos + 1
+                if (ln & 0xc0) == 0xc0:
+                    return pos + 2
+                pos += 1 + ln
+            return len(buf)
+
+        pos = 12
+        for _ in range(qd):
+            pos = _skip(resp, pos) + 4
+        for _ in range(an):
+            pos = _skip(resp, pos)
+            if pos + 10 > len(resp):
+                break
+            rtype, _rcls, _ttl, rdlen = struct.unpack('!HHIH', resp[pos:pos + 10])
+            pos += 10
+            if rtype == 28 and rdlen == 16 and pos + 16 <= len(resp):
+                return socket.inet_ntop(socket.AF_INET6, resp[pos:pos + 16])
+            pos += rdlen
+    except Exception:
+        return ''
+    return ''
+
+
+def _apply_dns64_system(ns1, ns2=''):
+    """将验证通过的 DNS64 写入 systemd-resolved 或 /etc/resolv.conf（保持 0644）。"""
+    rc_path = Path('/etc/resolv.conf')
+    bak = Path('/etc/resolv.conf.soco.bak')
+    try:
+        if rc_path.exists() and not bak.exists():
+            shutil.copyfile(str(rc_path), str(bak))
+    except OSError:
+        pass
+    try:
+        real_rc = str(rc_path.resolve())
+    except OSError:
+        real_rc = ''
+    if shutil.which('systemctl') and svc_state('systemd-resolved') == 'active' \
+       and real_rc.startswith('/run/systemd/resolve/'):
+        try:
+            d = Path('/etc/systemd/resolved.conf.d')
+            d.mkdir(parents=True, exist_ok=True)
+            dns_val = ('%s %s' % (ns1, ns2)).strip()
+            (d / '99-soco-nat64.conf').write_text('[Resolve]\nDNS=%s\n' % dns_val, encoding='utf-8')
+            sh(['systemctl', 'restart', 'systemd-resolved'], timeout=20)
+            time.sleep(1)
+            return True
+        except OSError:
+            return False
+    try:
+        old_lines = []
+        if rc_path.is_file():
+            old_lines = [ln for ln in rc_path.read_text(encoding='utf-8', errors='replace').splitlines()
+                         if '# soco-nat64' not in ln]
+        new_lines = ['nameserver %s # soco-nat64' % ns1]
+        if ns2:
+            new_lines.append('nameserver %s # soco-nat64' % ns2)
+        new_lines.extend(old_lines)
+        body = '\n'.join(new_lines) + '\n'
+        tmp = rc_path.with_name('.resolv.conf.so-tmp')
+        tmp.write_text(body, encoding='utf-8')
+        os.chmod(tmp, 0o644)
+        try:
+            os.replace(str(tmp), str(rc_path))
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            rc_path.write_text(body, encoding='utf-8')
+            os.chmod(rc_path, 0o644)
+        if shutil.which('resolvectl'):
+            sh(['resolvectl', 'flush-caches'], timeout=10)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_github_reachability():
+    """确保可访问 GitHub（纯 IPv6 环境自动配置 NAT64/DNS64，否则探测镜像）。返回 (ok, proxy_prefix)。"""
+    env_proxy = (os.environ.get('SO_GH_PROXY') or '').strip()
+    if env_proxy:
+        return True, env_proxy.rstrip('/') + '/'
+    rc, _ = sh(['curl', '-fsSI', '--connect-timeout', '4', '--max-time', '8', 'https://github.com'], timeout=15)
+    if rc == 0:
+        return True, ''
+    has_v4 = sh(['curl', '-4fsSI', '--connect-timeout', '3', '--max-time', '5',
+                 'https://www.cloudflare.com/cdn-cgi/trace'], timeout=10)[0] == 0
+    has_v6 = sh(['curl', '-6fsSI', '--connect-timeout', '3', '--max-time', '5',
+                 'https://www.cloudflare.com/cdn-cgi/trace'], timeout=10)[0] == 0
+    if not has_v4 and has_v6 and is_root() and os.environ.get('SO_SKIP_IPV6_FIX') != '1':
+        warn('检测到纯 IPv6 环境且直连 GitHub 不可达，尝试自动配置 NAT64/DNS64…')
+        for ns1, ns2 in DNS64_CANDIDATES:
+            aaaa = _dns64_query(ns1, 'github.com')
+            if not aaaa:
+                continue
+            rc_t, _ = sh(['curl', '-6fsSI', '--connect-timeout', '4', '--max-time', '7',
+                          '--resolve', 'github.com:443:[%s]' % aaaa, 'https://github.com'], timeout=15)
+            if rc_t == 0 and _apply_dns64_system(ns1, ns2):
+                if sh(['curl', '-fsSI', '--connect-timeout', '5', '--max-time', '10',
+                       'https://github.com'], timeout=15)[0] == 0:
+                    ok('已自动配置 NAT64/DNS64（%s），GitHub 可通过 IPv6 访问' % ns1)
+                    return True, ''
+    for p in GH_MIRRORS:
+        rc_m, _ = sh(['curl', '-fsSI', '--connect-timeout', '4', '--max-time', '8',
+                      p + 'https://raw.githubusercontent.com/hk66443/soco/main/README.md'], timeout=15)
+        if rc_m == 0:
+            ok('直连 GitHub 不可达，已自动使用镜像：%s' % p)
+            return True, p
+    return False, ''
+
+
+def _curl_fetch_gh(raw_url, dst_path, max_time=240, proxy=''):
+    """弱网/纯 IPv6 安全下载 GitHub 资源：连接超时 + 低速熔断 + 自动重试 + 镜像轮询回退。"""
+    dst = Path(dst_path)
+    base_args = ['curl', '-fsSL', '--connect-timeout', '15', '--max-time', str(max_time),
+                 '--speed-limit', '1024', '--speed-time', '30',
+                 '--retry', '2', '--retry-delay', '2', '--retry-connrefused']
+    tried = []
+    candidates = []
+    if proxy:
+        candidates.append((proxy, proxy + raw_url))
+        candidates.append(('', raw_url))
+    else:
+        candidates.append(('', raw_url))
+    for p in GH_MIRRORS:
+        if p != proxy:
+            candidates.append((p, p + raw_url))
+    for tag, u in candidates:
+        tried.append(u)
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if tag and tag != proxy:
+            warn('直连/上一源超时或失败，尝试镜像回退：%s' % tag)
+        rc, _s = sh(base_args + [u, '-o', str(dst)], timeout=max_time + 30)
+        if rc == 0 and dst.is_file() and dst.stat().st_size > 0:
+            if tag:
+                os.environ['SO_GH_PROXY'] = tag
+            return True, u
+    try:
+        dst.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False, tried[0] if tried else raw_url
+
+
+def ensure_probe_client(ctx):
+    """自动下载安装 sing-box-probe 到 bin_dir（支持 amd64/arm64、纯 IPv6 NAT64、镜像回退与原子替换）。"""
+    cur = probe_client(ctx)
+    if cur is not None and _singbox_version_ok(cur):
+        return cur
+    if not is_root() or not shutil.which('curl') or not shutil.which('tar'):
+        return cur
+    ver = SINGBOX_VER
+    ver_num = ver.lstrip('v')
+    a_name = 'arm64' if arch() == 'arm64' else 'amd64'
+    raw_url = ('https://github.com/SagerNet/sing-box/releases/download/'
+               '%s/sing-box-%s-linux-%s.tar.gz' % (ver, ver_num, a_name))
+    _ok, proxy = ensure_github_reachability()
+    bd = Path(ctx['bin_dir'])
+    bd.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path('/var/tmp') if Path('/var/tmp').is_dir() else Path(tempfile.gettempdir())
+    td = Path(tempfile.mkdtemp(prefix='so-sb-', dir=str(tmp_root)))
+    try:
+        tgz = td / 'sb.tgz'
+        warn('正在自动安装探测客户端 sing-box-probe（%s, %s）…' % (a_name, ver))
+        fetched, used_url = _curl_fetch_gh(raw_url, tgz, max_time=240, proxy=proxy)
+        if not fetched:
+            warn('sing-box-probe 下载失败（直连与镜像回退均失败）：%s' % used_url)
+            return cur
+        rc2, _s2 = sh(['tar', 'xzf', str(tgz), '-C', str(td)], timeout=120)
+        if rc2 != 0:
+            warn('sing-box-probe 解包失败（检查 /var/tmp 空间）')
+            return cur
+        found = next((p for p in td.rglob('sing-box') if p.is_file()), None)
+        if not found:
+            warn('sing-box 压缩包内未找到 sing-box 二进制')
+            return cur
+        # 原子替换：避免覆盖正在运行的 sing-box-probe 时触发 ETXTBSY (Text file busy)
+        dst = bd / 'sing-box-probe'
+        tmp_dst = bd / ('.sing-box-probe.new.%d' % os.getpid())
+        try:
+            shutil.copy2(str(found), str(tmp_dst))
+            os.chmod(tmp_dst, 0o755)
+            os.replace(str(tmp_dst), str(dst))
+        finally:
+            try:
+                tmp_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if _singbox_version_ok(dst):
+            ok('已自动安装探测客户端 → %s' % dst)
+            return dst
+        warn('安装后的 sing-box-probe 无法执行（架构不匹配？）')
+        return cur
+    finally:
+        shutil.rmtree(str(td), ignore_errors=True)
+
+
+def libsoco_missing_libs(lib_path):
+    """检查 libsoco.so 是否缺动态依赖（如 libjson-c.so.5 / libcurl.so.4）。返回缺失库名列表。"""
+    p = Path(lib_path)
+    if not p.is_file() or not shutil.which('ldd'):
+        return []
+    rc, s = sh(['ldd', str(p)], timeout=15)
+    if rc != 0 and 'not found' not in s:
+        return []
+    miss = []
+    for ln in s.splitlines():
+        if 'not found' in ln:
+            name = ln.strip().split('=>')[0].strip().split()[0]
+            if name and name not in miss:
+                miss.append(name)
+    return miss
+
+
+def _pkg_install(pkgs):
+    """调用系统包管理器静默安装缺失包（带超时，防止弱网/纯 v6 源卡死）。返回 True/False。"""
+    pkgs = [p for p in pkgs if p]
+    if not pkgs or not is_root():
+        return False
+    env = {'DEBIAN_FRONTEND': 'noninteractive'}
+    if shutil.which('apt-get'):
+        apt_opts = ['-o', 'Acquire::http::Timeout=15', '-o', 'Acquire::https::Timeout=15',
+                    '-o', 'Acquire::Retries=2']
+        sh(['apt-get'] + apt_opts + ['update', '-qq'], timeout=120, env=env)
+        rc, _ = sh(['apt-get'] + apt_opts + ['install', '-y', '-qq'] + pkgs, timeout=240, env=env)
+        return rc == 0
+    if shutil.which('dnf'):
+        return sh(['dnf', '--setopt=timeout=15', '--setopt=retries=2', 'install', '-y', '-q'] + pkgs, timeout=240)[0] == 0
+    if shutil.which('yum'):
+        return sh(['yum', '--setopt=timeout=15', '--setopt=retries=2', 'install', '-y', '-q'] + pkgs, timeout=240)[0] == 0
+    if shutil.which('apk'):
+        return sh(['apk', 'add', '--no-cache', '-q'] + pkgs, timeout=240)[0] == 0
+    if shutil.which('pacman'):
+        return sh(['pacman', '-Sy', '--noconfirm', '--needed'] + pkgs, timeout=240)[0] == 0
+    return False
+
+
+def auto_install_deps(ctx):
+    """自动补齐预检缺的系统工具与 libsoco.so 动态库（nftables/iproute2/openssl/curl/libjson-c5/libcurl4）。"""
+    if not is_root() or os.environ.get('SO_SKIP_DEPS') == '1':
+        return False
+    is_apt = bool(shutil.which('apt-get'))
+    pkgs = []
+    cmd_map = {'nft': 'nftables', 'ss': 'iproute2', 'openssl': 'openssl', 'curl': 'curl'}
+    for cmd, pkg in cmd_map.items():
+        if not shutil.which(cmd) and pkg not in pkgs:
+            pkgs.append(pkg)
+    need_curl_lib = False
+    miss_libs = libsoco_missing_libs(Path(ctx['bin_dir']) / 'libsoco.so')
+    for lib in miss_libs:
+        if 'libjson-c' in lib:
+            p = 'libjson-c5' if is_apt else 'json-c'
+            if p not in pkgs:
+                pkgs.append(p)
+        elif 'libcurl' in lib:
+            need_curl_lib = True
+    did = False
+    if pkgs:
+        warn('自动补齐缺失系统依赖：%s' % ' '.join(pkgs))
+        did = _pkg_install(pkgs) or did
+    if need_curl_lib:
+        warn('自动补齐 libcurl 运行库…')
+        if is_apt:
+            did = (_pkg_install(['libcurl4t64']) or _pkg_install(['libcurl4'])) or did
+        else:
+            did = _pkg_install(['libcurl']) or did
+    return did
 
 
 def preflight(ctx=None, need_bin=True, allow_missing=False):
@@ -890,6 +1674,10 @@ def preflight(ctx=None, need_bin=True, allow_missing=False):
             if em and want and em != want:
                 probs.append('%s 架构不符：这是 %s 的二进制，当前机器是 %s'
                              % (n, 'arm64' if em == 183 else 'amd64' if em == 62 else 'em%d' % em, arch()))
+        if not allow_missing:
+            mlibs = libsoco_missing_libs(bd / 'libsoco.so')
+            if mlibs:
+                probs.append('libsoco.so 缺动态库：%s' % ', '.join(mlibs))
     return probs
 
 
@@ -897,7 +1685,7 @@ def preflight_warn(ctx):
     """不阻断安装、但必须告知的缺项。"""
     warns = []
     if probe_client(ctx) is None:
-        warns.append('缺探测客户端 sing-box-probe（probe / doctor 会用到，见 DEPLOY.md §2.1）')
+        warns.append('尚未安装 sing-box-probe（将在 [7/7] 自动补装）')
     if probe_script(ctx) is None:
         warns.append('缺 probe_many.py（install 会从项目 _ops/ 拷，拷不到就手放）')
     return warns
@@ -933,7 +1721,8 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     kv('面板', url)
     kv('配置', str(conf_path))
     kv('单元', svc + '.service')
-    kv('面板密钥 webapi_key', key[:8] + '…' + key[-4:] + '  ' + key_note)
+    masked_key = (key[:8] + '…' + key[-4:]) if len(key) > 12 else (key[:4] + '…')
+    kv('面板密钥 webapi_key', masked_key + '  ' + key_note)
     kv('授权密钥 soga_key', soga_key[:8] + '…（本工程不校验，随机即可）')
     if cert.get('mode'):
         kv('证书', '%s %s' % (cert['mode'], cert.get('domain') or ''))
@@ -942,6 +1731,10 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     i += 1
     step(i, n_steps, '环境预检', 'run')
     probs = preflight(ctx, need_bin=True, allow_missing=dry)
+    if probs and not dry:
+        # 缺 nft / openssl / ss / libsoco 动态库时自动补装后再复检，不再让客户手动退出去 apt
+        if auto_install_deps(ctx):
+            probs = preflight(ctx, need_bin=True, allow_missing=dry)
     if probs:
         step(i, n_steps, '环境预检', 'fail', '; '.join(probs))
         return 2
@@ -965,6 +1758,18 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
             if src.is_file():
                 shutil.copy2(src, dst)
                 os.chmod(dst, mode)
+        # 确保全局命令 so-console 可用，退出菜单后直接执行不会 command not found
+        console_src = (pkg / 'console' / 'so-console').resolve()
+        if console_src.is_file():
+            try:
+                Path('/usr/local/bin').mkdir(parents=True, exist_ok=True)
+                link = Path('/usr/local/bin/so-console')
+                if not (link.exists() and link.resolve() == console_src):
+                    if link.is_symlink() or link.exists():
+                        link.unlink()
+                    link.symlink_to(console_src)
+            except OSError:
+                pass
         if pkg != Path(ctx['pkg']):
             ctx['pkg'] = str(pkg)      # 记住实际项目目录，后续命令都好使
     step(i, n_steps, '目录与二进制', 'ok', 'soco %s' % human_size(bd / 'soco'))
@@ -974,26 +1779,44 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     if dry:
         step(i, n_steps, '写入配置（主控信息 + 证书）', 'skip', 'dry-run')
     else:
+        cert_dir = (bd / 'cert') if main_inst else (bd / 'cert' / name)
         if cert.get('mode') == 'self':
-            cf, kf = self_cert(bd / 'cert', cert.get('domain') or '')
+            cf, kf = self_cert(cert_dir, cert.get('domain') or '')
             cert['cert_file'], cert['key_file'] = cf, kf
             cert['mode'] = 'file'
             ok('自签证书 → %s' % cf)
         elif cert.get('mode') == 'file':
-            for p in (cert.get('cert_file'), cert.get('key_file')):
-                if not p or not Path(p).is_file():
-                    step(i, n_steps, '写入配置（主控信息 + 证书）', 'fail', '证书文件不存在：%s' % p)
-                    return 3
+            cf, kf, cerr = resolve_cert_files(cert.get('cert_file', ''),
+                                              cert.get('key_file', ''),
+                                              domain=cert.get('domain', ''))
+            if cerr:
+                step(i, n_steps, '写入配置（主控信息 + 证书）', 'fail', cerr)
+                return 3
+            cert['cert_file'], cert['key_file'] = cf, kf
+        elif cert.get('mode') in ('http', 'dns'):
+            cert_dir.mkdir(parents=True, exist_ok=True)
+            if not cert.get('cert_file') or (not main_inst and cert['cert_file'] == str(bd / 'cert' / 'cert.pem')):
+                cert['cert_file'] = str(cert_dir / 'cert.pem')
+                cert['key_file'] = str(cert_dir / 'key.pem')
         bak = None
         if conf_path.exists():
             bak = Path(str(conf_path) + '.bak.%s' % time.strftime('%Y%m%d%H%M%S'))
             warn('%s 已存在，先备份 %s，再按原版模板合并写入' % (conf_path, bak.name))
             shutil.copy2(conf_path, bak)
-        write_conf(conf_path, node_id, stype, url, key, soga_key, cert, log_level=lvl)
+        extra_kv = None
+        if not main_inst:
+            inst_priv = Path(ctx['inst_dir']) / 'instances' / name
+            (inst_priv / 'access_log').mkdir(parents=True, exist_ok=True)
+            extra_kv = {
+                'log_file_dir': str(inst_priv) + '/',
+                'ip_user_cache_save_dir': str(inst_priv) + '/',
+                'access_log_dir': str(inst_priv / 'access_log'),
+            }
+        write_conf(conf_path, node_id, stype, url, key, soga_key, cert, log_level=lvl, extra_kv=extra_kv)
         kept = [k for k in CONF_OPTIONAL
                 if bak and parse_conf(bak).get(k, '') not in ('', CONF_OPTIONAL[k])]
         step(i, n_steps, '写入配置（主控信息 + 证书）', 'ok',
-             '原版模板结构 %d 键' % len(conf_template_keys())
+             '原版模板结构 %d 键, log_level=%s' % (len(conf_template_keys()), lvl)
              + (', 保留自定义 %d 项' % len(kept) if kept else '')
              + (', cert_mode=%s' % cert['mode'] if cert.get('mode') else ''))
 
@@ -1008,32 +1831,35 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 '-keyout', str(skey), '-out', str(scrt), '-subj', '/CN=%s' % LICENCE_HOSTS[0],
                 '-addext', 'subjectAltName=DNS:%s' % LICENCE_HOSTS[0]])
             os.chmod(skey, 0o600)
-        missing = [h for h in LICENCE_HOSTS if h not in read_hosts()]
-        if missing:
-            try:
-                with Path('/etc/hosts').open('a', encoding='utf-8') as f:
-                    f.write(''.join('\n127.0.0.1 %s\n' % h for h in missing))
-            except OSError as e:
-                # 只读 /etc/hosts（容器、immutable 属性）时以前直接 traceback；
-                # 这里算「闸门路径没铺好」，明确判失败并说清后果。
-                step(i, n_steps, '授权 sink + hosts + nft', 'fail',
-                     '/etc/hosts 不可写：%s（600 s 闸门不会被压制）' % e)
-                return 4
+        try:
+            added_h, dedup_h = ensure_hosts_entries('/etc/hosts', LICENCE_HOSTS)
+        except OSError as e:
+            # 只读 /etc/hosts（容器、immutable 属性）时以前直接 traceback；
+            # 这里算「闸门路径没铺好」，明确判失败并说清后果。
+            step(i, n_steps, '授权 sink + hosts + nft', 'fail',
+                 '/etc/hosts 不可写：%s（600 s 闸门不会被压制）' % e)
+            return 4
         # sink 38443 的真实验证放在下一步（systemd 单元）之后：那一步才写单元并启动 sink。
-        # 这里曾直接读「后一步才赋值」的 sink_up，导致首装/修复一律在 [4/7] 抛
-        # UnboundLocalError —— 单元永远写不出来、服务永远起不来（2026-11-27 现网事故）。
+        h_note = 'hosts +%d' % added_h + (' / 去重 %d' % dedup_h if dedup_h else '')
         step(i, n_steps, '授权 sink + hosts + nft', 'ok',
-             'hosts +%d（sink 38443 与 nft dnat 在下一步启动并验证）' % len(missing))
+             '%s（sink 38443 与 nft dnat 在下一步启动并验证）' % h_note)
 
     i += 1
     step(i, n_steps, 'systemd 单元', 'run')
     if dry:
         step(i, n_steps, 'systemd 单元', 'skip', 'dry-run')
     else:
-        # 实例部署的前置硬校验：必须能从面板拉到节点 config（server_port 是实例的唯一端口来源）。
-        # 主实例允许面板暂时抽风（已有 listener 不受影响），实例不行——否则会起一个没端口的僵尸进程。
+        # 防止旧版官方 soga.service 与 soco 抢业务端口：主实例安装时自动停用旧 soga
+        if main_inst and svc_state('soga') == 'active':
+            warn('检测到旧版 soga.service 正在运行，先停用以避免端口冲突')
+            sh(['systemctl', 'stop', 'soga.service'])
+            sh(['systemctl', 'disable', 'soga.service'])
+
+        # 面板端口预检（防端口冲突）：
+        # - 多实例必须能从面板拉到 server_port，且不得与已有服务/实例撞端口；
+        # - 主实例若能拉到 server_port 且被非 soco 进程占用，也提前明确告警。
+        pc = panel_config(conf_path)
         if not main_inst:
-            pc = panel_config(conf_path)
             if not pc or not pc.get('server_port'):
                 step(i, n_steps, 'systemd 单元', 'fail',
                      '面板接口拉不到节点 config / server_port（实例不会监听端口）')
@@ -1045,6 +1871,36 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                     except OSError:
                         pass
                 return 3
+            inst_port = str(pc['server_port'])
+            conflicts = port_conflict(inst_port, ignore_pids={main_pid(svc)})
+            if conflicts:
+                desc = ', '.join('%s(pid=%s)' % (pn, p or '?') for pn, p in conflicts)
+                step(i, n_steps, 'systemd 单元', 'fail',
+                     '端口冲突：:%s 已被 %s 占用，停止启动实例 %s' % (inst_port, desc, name))
+                warn('请在面板给节点 %s 分配不冲突的 server_port 后重跑' % node_id)
+                if not conf_existed:
+                    try:
+                        conf_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return 3
+        elif pc and pc.get('server_port'):
+            mport = str(pc['server_port'])
+            mconf = [(pn, p) for pn, p in port_conflict(mport, ignore_pids={main_pid(svc)})
+                     if pn not in ('soco', 'soga')]
+            if mconf:
+                desc = ', '.join('%s(pid=%s)' % (pn, p or '?') for pn, p in mconf)
+                step(i, n_steps, 'systemd 单元', 'fail',
+                     '端口冲突：业务端口 :%s 已被外部进程 %s 占用' % (mport, desc))
+                warn('请先停掉占用 :%s 的进程或在面板更换节点端口后重跑 install' % mport)
+                return 3
+
+        # 检查授权 sink 38443 是否被无关进程占用
+        sink_conf = port_conflict('38443', ignore_pids={main_pid('soco-licence-sink')})
+        if sink_conf:
+            desc = ', '.join('%s(pid=%s)' % (pn, p or '?') for pn, p in sink_conf)
+            warn('端口 :38443 当前被 %s 占用，可能影响 soco-licence-sink 启动' % desc)
+
         us = Path('/etc/systemd/system')
         # journal 里的 INFO 行由 systemd 侧过滤：log_level=info 时 LogLevelMax 必须跟着放开，
         # 否则 even with info，console 也读不到 current user num（本地人数永远 '-'）
@@ -1060,10 +1916,11 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         rg_rc, _ = sh(['systemctl', 'start', 'soco-routes-guard.path'])
         if rg_rc != 0:
             warn('routes 守卫没起来（rc=%d）：nfu 覆盖 routes.toml 后 TW 分流不会自动补回' % rg_rc)
-        # 先 restart 再 start：sink.py 可能刚被更新（修 bug 后重跑 install），
-        # 只 start 的话 systemd 认为它已在跑，新代码不会生效（曾因此 38443 一直不监听）
+        # 先 restart 再 start：sink.py 与 nft 规则可能被更新或被其它防火墙清掉，
+        # soco-sink-redirect 内部先 flush 自己的 redir 链再加 1 条规则，重复重启绝不叠加重复规则。
         sh(['systemctl', 'restart', 'soco-licence-sink.service'])
-        sh(['systemctl', 'start', 'soco-sink-redirect.service'])
+        nft_rc, nft_err = sh(['systemctl', 'restart', 'soco-sink-redirect.service'])
+        nft_ok = (nft_rc == 0) and nft_redir_ok()
         # 等 sink 真的把 38443 绑上。首次安装时 unit 刚 enable，restart 可能返回非 0
         # （Job for … canceled / unit not found 的竞态），所以「等不到就再 restart 一次」，
         # 最多试 3 轮，每轮等 8 s —— 不能只看一次就判死。
@@ -1071,7 +1928,7 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         for attempt in range(3):
             for _ in range(10):
                 time.sleep(0.8)
-                if ':38443' in out(['ss', '-lnt']):
+                if port_listening('38443', proto='tcp'):
                     sink_up = True
                     break
             if sink_up:
@@ -1083,28 +1940,34 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
             sh(['systemctl', 'enable', 'soco-watchdog.service'])
             sh(['systemctl', 'enable', svc + '.service'])
             sh(['systemctl', 'restart', svc + '.service'])
-            sh(['systemctl', 'start', 'soco-watchdog.service'])
+            sh(['systemctl', 'restart', 'soco-watchdog.service'])
         else:
             sh(['systemctl', 'enable', svc + '.service'])
             sh(['systemctl', 'restart', svc + '.service'])
         cfg_save(ctx)
-        if sink_up:
-            step(i, n_steps, 'systemd 单元', 'ok', '%d 个单元 / daemon-reload / sink 38443' % len(UNITS))
+        if sink_up and nft_ok:
+            step(i, n_steps, 'systemd 单元', 'ok',
+                 '%d 个单元 / daemon-reload / sink 38443 / nft dnat' % len(UNITS))
         else:
             failed_sink = True
-            step(i, n_steps, 'systemd 单元', 'fail',
-                 '单元已写入，但 sink :38443 未监听（已重试 3 轮）')
-            warn('sink 服务 %s，但 38443 没在监听 —— 检查 sink.py 是否忽略 --listen'
-                 % svc_state('soco-licence-sink'))
-            warn('看日志： so-console logs soco-licence-sink 40')
+            reasons = []
+            if not sink_up:
+                reasons.append('sink :38443 未监听（已重试 3 轮）')
+            if not nft_ok:
+                reasons.append('nft dnat 未生效（%s）' % ((nft_err or '查 nft list ruleset').strip()[:80]))
+            step(i, n_steps, 'systemd 单元', 'fail', '；'.join(reasons))
+            if not sink_up:
+                warn('sink 服务 %s，但 38443 没在监听 —— 看日志： so-console logs soco-licence-sink 40'
+                     % svc_state('soco-licence-sink'))
+            if not nft_ok:
+                warn('闸门 nft 转发未就位 —— 看日志： so-console logs soco-sink-redirect 40')
 
     i += 1
     step(i, n_steps, '启动与状态', 'run')
     if dry:
         step(i, n_steps, '启动与状态', 'skip', 'dry-run')
     else:
-        # 等「业务端口真的 LISTEN」而不是「ss 有输出」（后者恒真，曾导致刚重启就判成功、
-        # 紧接着 probe 全部握手失败）。就绪时间实测 10–19 s，最多等 60 s。
+        # 等「业务端口真的 LISTEN（含 TCP 与 UDP，兼容 Hysteria）」。就绪时间实测 10–19 s，最多等 60 s。
         port, waited, own = '', 0.0, ''
         # 实例的期望端口只来自它自己的面板 config；主实例才允许回落到「主服务实际监听/console.conf」。
         expect = ''
@@ -1117,7 +1980,7 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 continue
             if main_inst:
                 p = port_of_service(svc) or det_port(ctx)
-                if p and (':%s' % p) in out(['ss', '-lnt']):
+                if p and port_listening(p):
                     port = p
                     break
             else:
@@ -1130,13 +1993,13 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 port = expect
         st, rs = svc_props(svc, 'ActiveState', 'NRestarts')
         pid = main_pid(svc)
-        listening = bool(own) if not main_inst else (bool(port) and (':%s' % port) in out(['ss', '-lnt']))
+        listening = bool(own) if not main_inst else (bool(port) and port_listening(port))
         if st == 'active' and listening:
             step(i, n_steps, '启动与状态', 'ok', 'pid=%s restarts=%s port=%s 就绪 %.0fs'
                  % (pid, rs, port, waited))
         elif st == 'active' and not main_inst:
             start_failed = True
-            busy = expect and (':%s' % expect) in out(['ss', '-lnt'])
+            busy = expect and port_listening(expect)
             step(i, n_steps, '启动与状态', 'fail',
                  '实例没监听自己的端口 %s%s（%.0fs）'
                  % (expect or '-',
@@ -1167,35 +2030,33 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         if not script.is_file():
             step(i, n_steps, '真实握手验证', 'fail', 'probe_many.py 缺失')
             failed += 1
-        elif probe_client(ctx) is None:
-            # 缺 sing-box 客户端：明确说清「装什么、怎么装」，不要只丢一个 FileNotFoundError
-            step(i, n_steps, '真实握手验证', 'skip', '缺 sing-box-probe（不影响服务运行）')
-            warn('真实握手需要 sing-box 客户端，装一下再重跑 install 即可验证：')
-            warn('  curl -fsSL -o /tmp/sb.tgz https://github.com/SagerNet/sing-box/releases/download/'
-                 'v1.14.5/sing-box-1.14.5-linux-%s.tar.gz' % ('arm64' if arch() == 'arm64' else 'amd64'))
-            warn('  tar xzf /tmp/sb.tgz -C /tmp && install -m 755 /tmp/sing-box-*/sing-box '
-                 '%s/sing-box-probe' % ctx['bin_dir'])
-            warn('（服务本身已起来，这一步只是「验证」；跳过不算失败）')
         else:
-            # 重启后第一轮可能还在拉用户（实测有 1/3 的假失败），失败就等 15 s 再来一轮
-            rc, s, line, tries = 1, '', [], 0
-            for tries in (1, 2):
-                if tries > 1:
-                    warn('首轮握手未全通过，等 15 s 复测（重启后仍在拉用户）')
-                    time.sleep(15)
-                # 实例验证必须用**实例自己的配置**拉用户/端口：probe_many.py 默认读主配置，
-                # 不传 SO_PROBE_CONF 会把「主实例通」当成「实例通」（之前在实例部署里误判 PASS）
-                probe_env = None if main_inst else {'SO_PROBE_CONF': str(conf_path)}
-                rc, s = sh(['python3', script, '3', '1,2,3'], timeout=300, env=probe_env)
-                line = [l for l in s.splitlines() if l.startswith('TOTAL')]
-                if rc == 0:
-                    break
-            if rc == 0:
-                step(i, n_steps, '真实握手验证', 'ok',
-                     (line[0] if line else '3/3') + ('（第 %d 轮）' % tries if tries > 1 else ''))
+            sb = probe_client(ctx)
+            if sb is None or not _singbox_version_ok(sb):
+                sb = ensure_probe_client(ctx)
+            if sb is None:
+                step(i, n_steps, '真实握手验证', 'skip', '自动补装 sing-box-probe 失败（不影响服务运行）')
+                warn('可手动安装 sing-box 到 %s/sing-box-probe 后执行 so-console probe 3' % ctx['bin_dir'])
             else:
-                step(i, n_steps, '真实握手验证', 'fail', (line[0] if line else s.strip()[-60:]))
-                failed += 1
+                # 重启后第一轮可能还在拉用户（实测有 1/3 的假失败），失败就等 15 s 再来一轮
+                rc, s, line, tries = 1, '', [], 0
+                for tries in (1, 2):
+                    if tries > 1:
+                        warn('首轮握手未全通过，等 15 s 复测（重启后仍在拉用户）')
+                        time.sleep(15)
+                    # 实例验证必须用**实例自己的配置**拉用户/端口：probe_many.py 默认读主配置，
+                    # 不传 SO_PROBE_CONF 会把「主实例通」当成「实例通」（之前在实例部署里误判 PASS）
+                    probe_env = None if main_inst else {'SO_PROBE_CONF': str(conf_path)}
+                    rc, s = sh(['python3', str(script), '3', '1,2,3'], timeout=300, env=probe_env)
+                    line = [l for l in s.splitlines() if l.startswith('TOTAL')]
+                    if rc == 0:
+                        break
+                if rc == 0:
+                    step(i, n_steps, '真实握手验证', 'ok',
+                         (line[0] if line else '3/3') + ('（第 %d 轮）' % tries if tries > 1 else ''))
+                else:
+                    step(i, n_steps, '真实握手验证', 'fail', (line[0] if line else s.strip()[-80:]))
+                    failed += 1
 
     head('完成')
     kv('服务', '%s.service (%s)' % (svc, svc_state(svc)))
@@ -1233,28 +2094,69 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
     cert = {'mode': mode, 'domain': preset_domain, 'cert_file': '', 'key_file': '',
             'dns_provider': ''}
     if mode == 'panel':
-        cert['domain'] = cert['domain'] or ask('域名（面板证书用的 SNI，可回车跳过）',
-                                               default='', valid=r'.*')
+        if not cert['domain']:
+            raw_d = ask('域名（面板证书用的 SNI，可回车跳过）', allow_empty=True)
+            if raw_d:
+                dn, derr = normalize_domain(raw_d)
+                cert['domain'] = dn if not derr else clean_input(raw_d)
         ok('证书由面板下发，节点侧不写 cert_file')
         return cert
-    cert['domain'] = cert['domain'] or ask('证书域名（SNI）', valid=r'[A-Za-z0-9.-]{4,}',
-                                            hint='例如 node.example.com')
+    if cert['domain']:
+        dn, derr = normalize_domain(cert['domain'])
+        cert['domain'] = dn if not derr else clean_input(cert['domain'])
+    while not cert['domain']:
+        raw_d = ask('证书域名（SNI，如 vowa88.top）')
+        dn, derr = normalize_domain(raw_d)
+        if derr:
+            warn(derr)
+            continue
+        if dn != raw_d.strip():
+            ok('已规范化域名：%s' % dn)
+        cert['domain'] = dn
     if mode == 'self':
         ok('本机自签：装的时候生成 cert/key 到 %s/cert/' % cfg_load()['bin_dir'])
     elif mode == 'file':
-        cert['cert_file'] = ask('证书文件路径（fullchain）', valid=r'/\S+',
-                                 hint='绝对路径，例如 /etc/ssl/fullchain.pem')
-        cert['key_file'] = ask('私钥文件路径', valid=r'/\S+',
-                                hint='绝对路径，例如 /etc/ssl/privkey.pem')
+        while True:
+            raw_cin = ask('证书文件或目录（支持只填目录，如 /etc/soga3/）',
+                          hint='支持目录或文件路径，自动去除首尾空格与引号')
+            cin = normalize_path(raw_cin)
+            if not cin:
+                warn('路径不能为空')
+                continue
+            cp = Path(cin)
+            if cp.is_dir():
+                cf, kf, cerr = resolve_cert_files(cin, '', domain=cert['domain'])
+                if cerr:
+                    warn(cerr)
+                    continue
+                cert['cert_file'], cert['key_file'] = cf, kf
+                ok('已从目录自动识别证书：%s' % cf)
+                ok('已从目录自动识别私钥：%s' % kf)
+                break
+            if not cp.is_file():
+                warn('路径不存在：%s，请重新输入' % cin)
+                continue
+            # 输入了具体证书文件：尝试在同目录找默认私钥，减少输入
+            _cf_g, kf_guess, _e = _cert_dir_scan(cp.parent, domain=cert['domain'] or cp.stem)
+            raw_kin = ask('私钥文件路径（或私钥目录）', default=kf_guess or None,
+                          hint='绝对路径或目录，例如 /etc/ssl/privkey.pem')
+            kin = normalize_path(raw_kin)
+            cf, kf, cerr = resolve_cert_files(cin, kin, domain=cert['domain'])
+            if cerr:
+                warn(cerr)
+                continue
+            cert['cert_file'], cert['key_file'] = cf, kf
+            break
     elif mode == 'http':
         ok('ACME HTTP-01：域名 %s 的 80 端口必须能从公网访问，soga 自己申请' % cert['domain'])
-        cert['cert_file'] = '/usr/local/soco/cert/cert.pem'
-        cert['key_file'] = '/usr/local/soco/cert/key.pem'
+        cert['cert_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'cert.pem')
+        cert['key_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'key.pem')
     elif mode == 'dns':
         cert['dns_provider'] = ask('DNS 提供商（如 cloudflare / aliyun / dnspod）',
-                                    valid=r'[a-z0-9_-]{3,}')
-        cert['cert_file'] = '/usr/local/soco/cert/cert.pem'
-        cert['key_file'] = '/usr/local/soco/cert/key.pem'
+                                    valid=r'[a-z0-9_-]{3,}',
+                                    transform=lambda s: clean_input(s).lower())
+        cert['cert_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'cert.pem')
+        cert['key_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'key.pem')
         warn('DNS-01 的 API 凭证放在环境变量里（soga 读取），不会写进配置文件')
     return cert
 
@@ -1262,23 +2164,36 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
 def wizard_target(ctx):
     """交互式收集：节点 ID / 协议 / 面板地址 / 面板通信密钥（+ TLS 协议再问证书）。"""
     head('安装向导  面板上的四项')
-    node_id = ask('节点 ID', valid=r'\d+', hint='只能是数字')
+    while True:
+        raw_nid = ask('节点 ID')
+        node_id, nerr = normalize_node_id(raw_nid)
+        if nerr:
+            warn(nerr)
+            continue
+        break
     say('  协议：')
     for k in sorted(PROTOS):
         kv('  %s' % k, PROTOS[k][1])
     pick = ask('选择', default='1', valid=r'[1-6]')
     stype = PROTOS[pick][0]
-    url = ask('面板地址', default='https://', valid=r'https?://\S+',
-              hint='形如 https://panel.example.com')
-    url = url.rstrip('/')
+    while True:
+        raw_url = ask('面板地址（支持直接填域名，自动补全 https://）')
+        url, uerr = normalize_url(raw_url)
+        if uerr:
+            warn(uerr)
+            continue
+        if url != raw_url.strip():
+            ok('已规范化面板地址：%s' % url)
+        break
     say('  webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）')
     key = ask('面板密钥 webapi_key', valid=r'\S{6,}', allow_empty=True,
-              hint='粘贴面板里的那串（至少 6 位、无空格）；直接回车 = 本机随机生成，装完再回填面板')
+              transform=normalize_key,
+              hint='粘贴面板里的那串（至少 6 位，自动去空格/换行）；直接回车 = 本机随机生成')
     cert = ask_cert(stype)
     say('')
     kv('固定：type', '%s / api=%s' % (FIXED['type'], FIXED['api']))
     kv('固定：间隔', 'pull/push %ss' % FIXED['check_interval'])
-    kv('固定：日志', 'log_level=%s（只记错误；要看本地人数就加 --log-level info）' % FIXED['log_level'])
+    kv('固定：日志', 'log_level=%s（默认可读本地人数；极省磁盘可加 --log-level error）' % FIXED['log_level'])
     kv('固定：soga_key', '随机生成（本工程不校验授权）')
     kv('固定：闸门', 'hosts + 本地 sink(38443) + nft dnat')
     return node_id, stype, url, key, cert
@@ -1299,28 +2214,37 @@ def cmd_install(c, a):
             '--webapi-key <面板的 webapi_key>')
         return 2
     if has_args:
-        node_id, url = a.node_id, a.url.rstrip('/')
+        node_id, nerr = normalize_node_id(a.node_id)
+        if nerr:
+            bad('--node-id 非法：%s' % nerr)
+            return 2
+        url, uerr = normalize_url(a.url)
+        if uerr:
+            bad('--url 非法：%s' % uerr)
+            return 2
         stype = getattr(a, 'stype', None) or ('vless' if arch() == 'arm64' else 'ss')
         if stype in TLS_PROTOS and not getattr(a, 'cert_mode', None):
             # vmess/trojan/anytls/hysteria 必须有证书；以前非交互不给 --cert-mode 也照样写配置，
             # 装完 soco 起不来（或裸跑），要人去猜原因。vless 走面板 REALITY，不算在内。
             bad('%s 需要证书：加 --cert-mode panel|self|file|http|dns'
                 % stype)
-            warn('例：--cert-mode self（本机自签，最快能用）｜--cert-mode http --cert-domain node.example.com')
+            warn('例：--cert-mode self（本机自签）｜--cert-mode file --cert-dir /etc/soga3/')
             return 2
         cert = cert_from_args(a, stype, c)
     else:
         node_id, stype, url, wizard_key, cert = wizard_target(c)
-    name = getattr(a, 'name', None) or 'main'
-    # 实例名不能等于主配置名：`--name soga` / `inst new soga` 会写到 /etc/soga/soga.conf，
-    # 把主实例的配置覆盖掉；同一份配置还会被 soco 与 soco@soga 两个进程同时读（抢端口）。
+    raw_name = clean_input(getattr(a, 'name', None) or 'main') or 'main'
     main_stem = Path(c['conf']).stem
-    if name != 'main' and name in (main_stem, 'soga', 'so'):
-        bad('实例名不能是主配置名（%s）；换一个，例如 jp1' % main_stem)
-        return 2
+    if raw_name.lower() == 'main':
+        name = 'main'
+    else:
+        name, name_err = normalize_inst_name(raw_name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
+            return 2
     conf_path = Path(c['conf']) if name == 'main' else Path(c['inst_dir']) / ('%s.conf' % name)
     # 面板密钥优先级：--webapi-key > 向导里贴的 > 已有配置沿用 > 本机随机（并提示回填面板）
-    key = getattr(a, 'webapi_key', None) or wizard_key or ''
+    key = normalize_key(getattr(a, 'webapi_key', None) or wizard_key or '')
     key_src = 'panel' if key else ''
     if not key and conf_path.is_file():
         old = key_of(conf_path, 'webapi_key')
@@ -1339,14 +2263,18 @@ def cmd_install(c, a):
 
 
 def cert_from_args(a, stype, c):
-    """非交互：根据 --cert-* 拼证书配置。"""
+    """非交互：根据 --cert-* 拼证书配置（自动清洗空格/引号/域名，支持 --cert-dir 或 --cert-file 传目录）。"""
     mode = getattr(a, 'cert_mode', None)
     if stype == 'ss' or not mode:
         return None
-    cert = {'mode': mode, 'domain': getattr(a, 'cert_domain', '') or '',
-            'cert_file': getattr(a, 'cert_file', '') or '',
-            'key_file': getattr(a, 'cert_key', '') or '',
-            'dns_provider': getattr(a, 'dns_provider', '') or ''}
+    raw_dom = getattr(a, 'cert_domain', '') or ''
+    dom, derr = normalize_domain(raw_dom) if raw_dom.strip() else ('', '')
+    cert_file = normalize_path(getattr(a, 'cert_file', '') or getattr(a, 'cert_dir', '') or '')
+    key_file = normalize_path(getattr(a, 'cert_key', '') or '')
+    cert = {'mode': mode, 'domain': dom if not derr else clean_input(raw_dom),
+            'cert_file': cert_file,
+            'key_file': key_file,
+            'dns_provider': clean_input(getattr(a, 'dns_provider', '') or '').lower()}
     if mode in ('http', 'dns', 'self') and not cert['cert_file']:
         cert['cert_file'] = str(Path(c['bin_dir']) / 'cert' / 'cert.pem')
         cert['key_file'] = str(Path(c['bin_dir']) / 'cert' / 'key.pem')
@@ -1369,8 +2297,8 @@ def cmd_status(c, _a):
             kv('运行时长/内存/CPU', '%s / %d MB / CPU %s%%' % (raw[0], int(raw[1]) // 1024, raw[2]))
         else:
             kv('运行时长/内存/CPU', ' '.join(raw) or '-')
-    kv('业务端口', '%s (%s)' % (port or '-', 'LISTEN' if port and ':' + port in out(['ss', '-lnt']) else 'DOWN'))
-    unum, usrc = last_user_num(svc, with_src=True)
+    kv('业务端口', '%s (%s)' % (port or '-', 'LISTEN' if port and port_listening(port) else 'DOWN'))
+    unum, usrc = last_user_num(svc, with_src=True, conf_path=c['conf'])
     if usrc.endswith('（实时）'):
         kv('用户（本地）', unum)
     elif unum == '-':
@@ -1382,7 +2310,9 @@ def cmd_status(c, _a):
     kv('分流（只读）', last_routes_line(svc))
     for u in ('soco-licence-sink', 'soco-sink-redirect', 'soco-watchdog'):
         kv(u, svc_state(u))
-    insts = sorted(p.stem for p in Path(c['inst_dir']).glob('*.conf') if p.stem != 'soga')
+    main_stem = Path(c['conf']).stem
+    insts = sorted(p.stem for p in Path(c['inst_dir']).glob('*.conf')
+                   if p.stem not in ('soga', 'soco', main_stem))
     kv('实例', ', '.join(insts) or '-')
     binf = Path(c['bin_dir']) / 'soco'
     kv('主程序', (out(['sha256sum', str(binf)])[:16] or '-') if binf.is_file() else 'MISSING')
@@ -1390,8 +2320,16 @@ def cmd_status(c, _a):
 
 
 def cmd_service(c, a):
-    act = getattr(a, 'action', None) or 'status'
+    act = getattr(a, 'action', None)
     svc = c['service']
+    if not act:
+        if sys.stdin.isatty():
+            picked = submenu_service(c)
+            if not picked:
+                return 0
+            act = picked[0]
+        else:
+            act = 'status'
     if act not in ('start', 'stop', 'restart', 'status'):
         bad('用法：service start|stop|restart|status（收到 %s）' % act)
         return 2
@@ -1409,9 +2347,9 @@ def cmd_service(c, a):
         for _ in range(24):
             time.sleep(1.5)
             port = port_of_service(svc) or det_port(c)
-            if port and (':%s' % port) in out(['ss', '-lnt']):
+            if port and port_listening(port):
                 break
-        if port and (':%s' % port) in out(['ss', '-lnt']):
+        if port and port_listening(port):
             ok(':%s 已就绪' % port)
         else:
             warn('端口还没起来（实测就绪 10–19 s），稍后 so-console status / logs 看一眼')
@@ -1422,7 +2360,7 @@ def cmd_service(c, a):
 
 def cmd_users(c, _a):
     head('用户数对照')
-    local, lsrc = last_user_num(c['service'], with_src=True)
+    local, lsrc = last_user_num(c['service'], with_src=True, conf_path=c['conf'])
     kv('本地（日志）', local if lsrc.endswith('（实时）') else '%s  %s' % (local, lsrc))
     n = panel_users(c)
     if n is None:
@@ -1431,12 +2369,14 @@ def cmd_users(c, _a):
     kv('面板（UniProxy）', '%d 个用户' % n)
     lvl = level_of(c['conf'])
     if local == '-':
-        if lvl == 'info':
-            warn('log_level=info 已开，但还没读到 INFO 行（刚重启？）——等一个 check_interval（60 s）再看')
+        if svc_state(c['service']) != 'active':
+            warn('主服务未运行（so-console service start）；面板侧 %d 个用户' % n)
+        elif lvl == 'info':
+            warn('log_level=info 已开，但还没读到同步行（刚重启？）——等一个 check_interval（60 s）再看')
         else:
-            warn('本地人数读不到（log_level=error 不写 INFO 行）；面板侧 %d 个用户；'
+            warn('本地人数读不到（当前 log_level=error）；面板侧 %d 个用户；'
                  '要本地对照就带 --log-level info 重装一次（会重启 soco，约 15 s）' % n)
-    elif lsrc.startswith('journal'):
+    elif lsrc.endswith('（实时）'):
         if local == str(n):
             ok('对照一致（本地实时）')
         else:
@@ -1470,8 +2410,11 @@ def cmd_probe(c, a):
     if script is None:
         bad('找不到 probe_many.py（先 so-console install，或放进 %s）' % c['bin_dir'])
         return 2
-    if probe_client(c) is None:
-        bad('找不到探测客户端（sing-box-probe），放在 %s/sing-box-probe 后重试（DEPLOY.md §2.1）'
+    sb = probe_client(c)
+    if sb is None or not _singbox_version_ok(sb):
+        sb = ensure_probe_client(c)
+    if sb is None:
+        bad('找不到探测客户端（sing-box-probe）且自动补装失败，可手动放至 %s/sing-box-probe 后重试（DEPLOY.md §2.1）'
             % c['bin_dir'])
         return 2
     idx = (getattr(a, 'idx', None) or '').replace(' ', '')
@@ -1517,13 +2460,13 @@ def cmd_probe(c, a):
 def cmd_gate(c, _a):
     head('600 秒闸门自检')
     svc = c['service']
-    hosts_ok = all(h in read_hosts() for h in LICENCE_HOSTS)
+    hosts_ok = hosts_has_all(read_hosts(), LICENCE_HOSTS)
     checks = [
         ('主服务 active', svc_state(svc) == 'active'),      # 服务没在跑时谈「闸门被压制」没意义
         ('hosts 4 条授权域名', hosts_ok),
         ('sink 服务', svc_state('soco-licence-sink') == 'active'),
-        ('sink 监听 38443', ':38443' in out(['ss', '-lnt'])),
-        ('nft dnat 127.0.0.1:443', '38443' in out(['nft', 'list', 'ruleset'])),
+        ('sink 监听 38443', port_listening('38443', proto='tcp')),
+        ('nft dnat 127.0.0.1:443', nft_redir_ok()),
         ('10 分钟无 key 错误', journal(svc).count('soga key') == 0),
     ]
     for name, good in checks:
@@ -1582,10 +2525,11 @@ def cmd_inst(c, a):
     d = Path(c['inst_dir'])
     if act == 'list':
         head('多机场实例')
+        main_stem = Path(c['conf']).stem
         rows = []
         for p in sorted(d.glob('*.conf')):
             n = p.stem
-            if n == 'soga':
+            if n in ('soga', 'soco', main_stem):
                 continue
             sv = inst_service(c, n)
             rows.append([n, key_of(p, 'node_id', '-'), key_of(p, 'server_type', '-'),
@@ -1593,7 +2537,7 @@ def cmd_inst(c, a):
         if rows:
             table(rows, ['实例', '节点ID', '协议', '状态', '重启'])
         else:
-            warn('还没有实例，用  so-console inst new')
+            warn('还没有实例，用  so-console inst new（或在菜单输入 inst new）')
         return 0
     if act in ('new', 'deploy'):
         head('新增实例')
@@ -1606,20 +2550,27 @@ def cmd_inst(c, a):
             if not sys.stdin.isatty():
                 bad('非交互模式必须给实例名：so-console inst new <名字> --node-id N --type T --url U --webapi-key K')
                 return 2
-            name = ask('实例名', valid=r'[a-z0-9_]{2,16}', hint='小写字母/数字/_')
-        if not re.fullmatch(r'[a-z0-9_]{2,16}', name):
-            bad('实例名只能是小写字母/数字/_，2–16 位：%s' % name)
+            name = ask('实例名', valid=r'[a-z0-9_]{2,16}',
+                       transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
+                       hint='小写字母/数字/_，2–16 位')
+        main_stem = Path(c['conf']).stem
+        name, name_err = normalize_inst_name(name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
             return 2
         if (d / ('%s.conf' % name)).exists():
             bad('实例 %s 已存在（先 inst remove 或换名字）' % name)
             return 1
-        main_stem = Path(c['conf']).stem
-        if name in (main_stem, 'soga', 'so'):
-            # 主配置同名：会把 /etc/soga/soga.conf 写成"实例配置"，主实例也跟着读它
-            bad('实例名不能是主配置名（%s）；换一个，例如 jp1' % main_stem)
-            return 2
         if getattr(a, 'node_id', None) and getattr(a, 'url', None):
-            node_id, stype, url = a.node_id, getattr(a, 'stype', None) or 'ss', a.url.rstrip('/')
+            node_id, nerr = normalize_node_id(a.node_id)
+            if nerr:
+                bad('--node-id 非法：%s' % nerr)
+                return 2
+            url, uerr = normalize_url(a.url)
+            if uerr:
+                bad('--url 非法：%s' % uerr)
+                return 2
+            stype = getattr(a, 'stype', None) or 'ss'
             if stype in TLS_PROTOS and not getattr(a, 'cert_mode', None):
                 bad('%s 实例需要证书：加 --cert-mode panel|self|file|http|dns' % stype)
                 return 2
@@ -1629,9 +2580,11 @@ def cmd_inst(c, a):
                 bad('非交互模式必须给 --node-id 与 --url（或去掉参数走交互向导）')
                 return 2
             node_id, stype, url, wkey, cert = wizard_target(c)
-        key = getattr(a, 'webapi_key', None) or wkey or secrets.token_hex(16)
-        key_src = 'panel' if (getattr(a, 'webapi_key', None) or wkey) else 'auto'
-        if not getattr(a, 'webapi_key', None) and not wkey:
+        raw_arg_key = normalize_key(getattr(a, 'webapi_key', None) or '')
+        wkey = normalize_key(wkey)
+        key = raw_arg_key or wkey or secrets.token_hex(16)
+        key_src = 'panel' if (raw_arg_key or wkey) else 'auto'
+        if not raw_arg_key and not wkey:
             # 实例重跑同样不该换面板密钥：已有实例配置就沿用
             inst_conf = Path(c['inst_dir']) / ('%s.conf' % name)
             if inst_conf.is_file():
@@ -1771,7 +2724,7 @@ def cmd_rollback(c, a):
     head('回滚')
     outdir = Path(os.environ.get('SO_BACKUP_DIR') or '/root')
     pick = None
-    want = getattr(a, 'file_opt', None) or getattr(a, 'file', None)
+    want = normalize_path(getattr(a, 'file_opt', None) or getattr(a, 'file', None) or '')
     if want:
         # --file 指定时必须先认这个文件：以前先查默认目录（/root）里有没有备份，
         # /root 空就直接「没有备份」返回 1，给了 --file 也没用。
@@ -1876,9 +2829,9 @@ def cmd_rollback(c, a):
     for _ in range(24):
         time.sleep(1.5)
         port = port_of_service(c['service']) or det_port(c)
-        if port and (':%s' % port) in out(['ss', '-lnt']):
+        if port and port_listening(port):
             break
-    if port and (':%s' % port) in out(['ss', '-lnt']):
+    if port and port_listening(port):
         ok('已恢复 %s（:%s 已就绪）' % (pick.name, port))
     else:
         warn('已恢复 %s，但 :%s 还没监听；稍后 so-console status / logs 看一眼' % (pick.name, port or '-'))
@@ -1898,6 +2851,12 @@ def cmd_verify(c, _a):
         else:
             bad('%s 缺失' % n)
             fails += 1
+    mlibs = libsoco_missing_libs(bd / 'libsoco.so')
+    if mlibs:
+        bad('libsoco.so 缺运行库：%s（跑 so-console install 可自动补齐）' % ', '.join(mlibs))
+        fails += 1
+    elif (bd / 'libsoco.so').is_file():
+        ok('libsoco.so 动态库依赖完整')
     if ps:
         ok('握手探测脚本 %s' % ps)
     else:
@@ -1926,39 +2885,39 @@ def cmd_doctor(c, _a):
     head('全量自检')
     bd = Path(c['bin_dir'])
     miss, _extra, _diff = conf_check(c, quiet=True)
+    mlibs = libsoco_missing_libs(bd / 'libsoco.so')
+    dport = det_port(c)
     rows = [
         ('二进制 soco', (bd / 'soco').is_file(), '按 DEPLOY §2 放置'),
-        ('适配层 libsoco.so', (bd / 'libsoco.so').is_file(), '同上'),
+        ('适配层 libsoco.so', (bd / 'libsoco.so').is_file() and not mlibs,
+         ('缺动态库 %s → so-console install' % ', '.join(mlibs)) if mlibs else '按 DEPLOY §2 放置'),
         ('节点配置', Path(c['conf']).is_file(), 'so-console install'),
         ('配置与原版模板一致', not miss, 'so-console install（conf check 看差异）'),
-        ('配置 log_level（error/info）', level_of(c['conf']) in LOG_LEVELS,
-         'so-console install --log-level error|info'),
+        ('配置 log_level（info/error）', level_of(c['conf']) in LOG_LEVELS,
+         'so-console install --log-level info|error'),
         ('主服务 active', svc_state(c['service']) == 'active', 'so-console service start'),
-        ('业务端口监听', bool(det_port(c)) and ':' + det_port(c) in out(['ss', '-lnt']), '看配置/日志'),
+        ('业务端口监听', bool(dport) and port_listening(dport), '看配置/日志'),
         ('sink active', svc_state('soco-licence-sink') == 'active', 'so-console install'),
-        ('sink 38443', ':38443' in out(['ss', '-lnt']), 'so-console install'),
-        ('nft dnat', '38443' in out(['nft', 'list', 'ruleset']), 'so-console install'),
+        ('sink 38443', port_listening('38443', proto='tcp'), 'so-console install'),
+        ('nft dnat', nft_redir_ok(), 'so-console install'),
         # 守卫没起来时 nfu 一重生成 routes.toml，TW 分流就被冲掉且不报错 —— 值得进自检
         ('routes 守卫 active', svc_state('soco-routes-guard.path') == 'active',
          'so-console install'),
-        ('hosts 授权域名', all(h in read_hosts() for h in LICENCE_HOSTS), 'so-console install'),
+        ('hosts 授权域名', hosts_has_all(read_hosts(), LICENCE_HOSTS), 'so-console install'),
         ('10 分钟无 key 错误', journal(c['service']).count('soga key') == 0, 'so-console gate'),
         ('10 分钟无认证失败', journal(c['service']).count('auth failed') == 0, '查面板 key'),
         ('适配层已加载', 'libsoco' in out(['cat', '/proc/%s/maps' % (main_pid(c['service']) or '0')]),
          'so-console install'),
-        ('握手客户端 sing-box-probe', probe_client(c) is not None, 'DEPLOY.md §2.1'),
+        ('握手客户端 sing-box-probe', probe_client(c) is not None, 'so-console install 自动补装'),
         ('面板接口可达', panel_users(c) is not None, '查 webapi_url / webapi_key / 网络'),
     ]
     fails = 0
     for name, good, hint in rows:
         print('  %s %-26s %s' % (col(G, '✔') if good else col(R, '✘'), name, '' if good else col(D, hint)))
         fails += 0 if good else 1
-    unum, usrc = last_user_num(c['service'], with_src=True)
-    if level_of(c['conf']) == 'info' and unum == '-':
-        # 刚重启后 60 s 内必然还没有 INFO 行：这是等待，不是故障，别记成 FAIL
-        warn('log_level=info 已开，但最近还没有 INFO 行（刚重启？）——等一个 check_interval（60 s）再看')
+    unum, usrc = last_user_num(c['service'], with_src=True, conf_path=c['conf'])
     if unum == '-':
-        warn('本地人数不可读：%s' % usrc)
+        warn('本地人数：%s' % usrc)
     elif usrc.endswith('（实时）'):
         kv('本地用户数', '%s（实时）' % unum)
     else:
@@ -2103,14 +3062,14 @@ def cmd_uninstall(c, a):
             warn('删不掉 %s（权限？）' % d)
             fails += 1
     for f in ('/var/log/soco-watchdog.log', '/var/log/soco-watchdog.log.1',
-              '/usr/bin/soco', '/usr/bin/soga', '/usr/bin/soco-uninstall',
-              '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
+              '/usr/local/bin/so-console', '/usr/bin/so-console', '/usr/bin/soco', '/usr/bin/soga',
+              '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
         try:
             Path(f).unlink(missing_ok=True)
         except OSError:
             pass
     for g in ('/tmp/probe-multi-*', '/var/tmp/probe-multi-*', '/var/tmp/so-bin.*',
-              '/var/tmp/so-clone.*'):
+              '/var/tmp/so-clone.*', '/var/tmp/so-src.*', '/var/tmp/so-sb.*'):
         for p in Path('/').glob(g.lstrip('/')):
             shutil.rmtree(str(p), ignore_errors=True)
     ok('已删除目录与日志')
@@ -2146,6 +3105,7 @@ def cmd_paths(c, _a):
     for k in ('pkg', 'bin_dir', 'conf', 'inst_dir'):
         kv(k, c[k])
     kv('console.conf', str(CFG))
+    kv('全局命令', shutil.which('so-console') or '/usr/local/bin/so-console（未软链）')
     kv('业务端口', det_port(c) or '-')
     kv('架构', c['arch'] or arch())
     return 0
@@ -2193,9 +3153,9 @@ def conf_check(c, path=None, quiet=False):
                                                    for k, cur, want in fixed_bad))
     else:
         ok('固定项符合预期：type/api/间隔')
-    if lvl == 'info':
-        say('  日志级别 log_level=info（允许的选项）：会写审计流水，本地人数可读；'
-            '磁盘吃紧可改回 error')
+    if lvl == 'error':
+        say('  日志级别 log_level=error（省磁盘模式）：不写 INFO 行，本地人数不可读；'
+            '要看本地人数用 --log-level info')
     return missing, extra, diff
 
 
@@ -2243,18 +3203,15 @@ def cmd_conf(c, a):
 
 
 # ══════════════════════════════════════════════════════════════ menu
-# 菜单里「必须带参数」的命令：只有它们才在选中后追问一行参数
-NEEDS_ARG = {'inst', 'service', 'probe', 'logs', 'routes', 'rollback', 'backup'}
-
 MENU = [
     ('deploy', [
-        ('1', 'install', '部署 / 修复本机节点（向导：只填 ID、协议、面板）'),
+        ('1', 'install', '部署 / 修复本机节点（向导：ID / 协议 / 面板 / 证书）'),
         ('2', 'inst', '多机场：部署 / 查看 / 启停 / 删除实例'),
     ]),
     ('运维', [
         ('3', 'status', '状态总览（服务 / 端口 / 人数 / 闸门 / 分流）'),
         ('4', 'service', '启动 / 停止 / 重启'),
-        ('5', 'logs', '日志（默认主服务，只记错误）'),
+        ('5', 'logs', '日志（默认主服务最后 100 行）'),
         ('6', 'users', '本地 vs 面板用户数'),
     ]),
     ('验证', [
@@ -2275,6 +3232,272 @@ MENU = [
     ]),
 ]
 
+MENU_BY_NUM = {num: cmd_name for _, items in MENU for num, cmd_name, _ in items}
+
+# 菜单里带子参数的命令：在菜单里直接敲编号/命令后按回车时，先问一行快捷参数，回车直接展开交互子菜单
+NEEDS_ARG = {
+    'inst':      'inst 参数（如 list / new / restart jp1，直接回车打开子菜单）: ',
+    'service':   'service 参数（如 start / stop / restart / status，直接回车打开子菜单）: ',
+    'logs':      'logs 参数（如 50 / soco-watchdog 40，直接回车打开子菜单）: ',
+    'probe':     'probe 参数（如 3 / 10 / all，直接回车打开子菜单）: ',
+    'routes':    'routes 参数（如 status / show / validate，直接回车打开子菜单）: ',
+    'backup':    'backup 参数（如 --keep 5，直接回车打开子菜单）: ',
+    'rollback':  'rollback 备份文件路径（直接回车打开子菜单选择）: ',
+    'conf':      'conf 参数（如 check / show / keys / get webapi_key，直接回车打开子菜单）: ',
+    'uninstall': 'uninstall 参数（如 --purge，直接回车打开子菜单）: ',
+}
+
+
+def flush_stdin():
+    """清掉 TTY 输入缓冲区里的残留按键（防止耗时任务期间误按键拼进下一轮菜单输入）。"""
+    if not sys.stdin.isatty():
+        return
+    try:
+        import termios
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def parse_menu_input(raw):
+    """解析主菜单输入：清理控制字符与 ANSI 转义、剥离误贴的 so-console 前缀、精确匹配编号。
+
+    返回 (action, argv)：
+      - ('', [])          空输入
+      - ('__quit__', [])  0 / q / quit / exit
+      - ('__help__', [])  ? / h / help
+      - (cmd_name, argv)  编号精确匹配（支持 `4 restart` / `7 all` 等编号+参数）或命令名
+    """
+    cleaned = re.sub(r'\x1b\[[0-9;]*[A-Za-z~]', '', str(raw or ''))
+    cleaned = ''.join(ch for ch in cleaned if ch.isprintable()).strip()
+    if not cleaned:
+        return '', []
+    low = cleaned.lower()
+    if low in ('0', 'q', 'quit', 'exit'):
+        return '__quit__', []
+    if low in ('?', 'h', 'help'):
+        return '__help__', []
+    parts = cleaned.split()
+    # 容错：用户在 so> 里直接粘贴了 `so-console status` 时自动剥掉前缀
+    if len(parts) >= 2 and parts[0].lower() in ('so-console', 'so'):
+        parts = parts[1:]
+    head_tok = parts[0]
+    rest = parts[1:]
+    if head_tok in MENU_BY_NUM:
+        return MENU_BY_NUM[head_tok], rest
+    return head_tok.lower(), rest
+
+
+def ask_submenu(title, items, default='0'):
+    """通用编号子菜单：items=[(num, key, desc), ...]。
+
+    支持输入编号或 key 名称；输入 0 / q / b / back / Ctrl+C 均返回 None（回到主菜单）。
+    """
+    head(title)
+    by_num = {}
+    by_key = {}
+    for num, key, desc in items:
+        kv(num, desc)
+        by_num[str(num)] = key
+        by_key[str(key).lower()] = key
+    kv('0', '返回主菜单（也可输入 q / b）')
+    flush_stdin()
+    while True:
+        tail = ' [%s]' % default if default is not None else ''
+        try:
+            raw = input('  选择%s: ' % col(D, tail)).strip()
+        except EOFError:
+            print()
+            return None
+        except KeyboardInterrupt:
+            print()
+            return None
+        if not raw and default is not None:
+            raw = str(default)
+        low = raw.lower()
+        if low in ('0', 'q', 'quit', 'exit', 'b', 'back'):
+            return None
+        if raw in by_num:
+            return by_num[raw]
+        if low in by_key:
+            return by_key[low]
+        warn('请输入列表中的编号（0–%d）' % len(items))
+
+
+def _list_inst_names(c):
+    d = Path(c['inst_dir'])
+    main_stem = Path(c['conf']).stem
+    if not d.is_dir():
+        return []
+    return sorted(p.stem for p in d.glob('*.conf') if p.stem not in ('soga', 'soco', main_stem))
+
+
+def _pick_inst_name(c, action_label):
+    names = _list_inst_names(c)
+    if not names:
+        warn('当前还没有多机场实例，请先选择「2 new」新增实例')
+        return None
+    items = [(str(i + 1), n, '%s（%s）' % (n, svc_state(inst_service(c, n))))
+             for i, n in enumerate(names)]
+    return ask_submenu('选择要 %s 的实例' % action_label, items, default='1')
+
+
+def submenu_service(c):
+    svc = c['service']
+    cur = svc_state(svc)
+    pick = ask_submenu('服务管理  %s（当前：%s）' % (svc, cur), [
+        ('1', 'start',   'start   启动主服务'),
+        ('2', 'stop',    'stop    停止主服务'),
+        ('3', 'restart', 'restart 重启主服务'),
+        ('4', 'status',  'status  查看详细状态'),
+    ], default='3' if cur == 'active' else '1')
+    return [pick] if pick else None
+
+
+def submenu_inst(c):
+    names = _list_inst_names(c)
+    summary = ('现有 %d 个：%s' % (len(names), ', '.join(names))) if names else '当前暂无实例'
+    pick = ask_submenu('多机场实例管理（%s）' % summary, [
+        ('1', 'list',    'list    查看所有实例及状态'),
+        ('2', 'new',     'new     新增一个多机场实例（进入向导）'),
+        ('3', 'start',   'start   启动指定实例'),
+        ('4', 'stop',    'stop    停止指定实例'),
+        ('5', 'restart', 'restart 重启指定实例'),
+        ('6', 'log',     'log     查看指定实例日志'),
+        ('7', 'remove',  'remove  删除指定实例'),
+    ], default='1' if names else '2')
+    if not pick:
+        return None
+    if pick in ('list', 'new'):
+        return [pick]
+    target = _pick_inst_name(c, pick)
+    return [pick, target] if target else None
+
+
+def submenu_logs(c):
+    svc = c['service']
+    pick = ask_submenu('日志查看', [
+        ('1', 'main100',  '%s（主服务，最近 100 行）' % svc),
+        ('2', 'main300',  '%s（主服务，最近 300 行）' % svc),
+        ('3', 'watchdog', 'soco-watchdog（探活守卫最近 80 行）'),
+        ('4', 'sink',     'soco-licence-sink（授权 sink 最近 80 行）'),
+        ('5', 'redir',    'soco-sink-redirect（nft 转发日志）'),
+        ('6', 'custom',   '自定义单元与行数（如 soco@jp1 80）'),
+    ], default='1')
+    if not pick:
+        return None
+    if pick == 'main100':
+        return [svc, '100']
+    if pick == 'main300':
+        return [svc, '300']
+    if pick == 'watchdog':
+        return ['soco-watchdog', '80']
+    if pick == 'sink':
+        return ['soco-licence-sink', '80']
+    if pick == 'redir':
+        return ['soco-sink-redirect', '80']
+    u = ask('单元名（如 %s / soco@jp1）' % svc, default=svc, valid=r'[A-Za-z0-9@._-]+')
+    n = ask('查看行数', default='100', valid=r'\d+', hint='请输入正整数')
+    return [u, n]
+
+
+def submenu_probe(_c):
+    pick = ask_submenu('真实握手验证', [
+        ('1', '3',      '抽检 3 个用户（推荐，快速验证）'),
+        ('2', '10',     '抽检 10 个用户'),
+        ('3', 'all',    '全量验证 all（逐个用户真实握手）'),
+        ('4', 'custom', '自定义数量与索引（如数量 3、索引 1,50,100）'),
+    ], default='1')
+    if not pick:
+        return None
+    if pick in ('3', '10', 'all'):
+        return [pick]
+    cnt = ask('抽检数量（正整数或 all）', default='3', valid=r'(?:[1-9]\d*|all)')
+    idx = ask('指定用户索引（逗号分隔，回车跳过）', valid=r'\d+(,\d+)*', allow_empty=True)
+    return [cnt, idx] if idx else [cnt]
+
+
+def submenu_routes(_c):
+    pick = ask_submenu('流媒体分流（只读查看）', [
+        ('1', 'status',   'status    查看分流摘要与加载状态'),
+        ('2', 'show',     'show      查看分流规则明细'),
+        ('3', 'validate', 'validate  校验 routes.toml 语法合法性'),
+    ], default='1')
+    return [pick] if pick else None
+
+
+def submenu_backup(_c):
+    pick = ask_submenu('备份（二进制 + 配置）', [
+        ('1', 'keep3',  '立即备份（默认保留最近 3 份）'),
+        ('2', 'keep5',  '立即备份（保留最近 5 份）'),
+        ('3', 'keep0',  '立即备份（不自动清理旧备份 --keep 0）'),
+        ('4', 'custom', '自定义保留份数（--keep N）'),
+    ], default='1')
+    if not pick:
+        return None
+    if pick == 'keep3':
+        return ['--keep', '3']
+    if pick == 'keep5':
+        return ['--keep', '5']
+    if pick == 'keep0':
+        return ['--keep', '0']
+    n = ask('保留最近多少份（0 = 不清理）', default='3', valid=r'\d+')
+    return ['--keep', n]
+
+
+def submenu_rollback(_c):
+    outdir = Path(os.environ.get('SO_BACKUP_DIR') or '/root')
+    cands = sorted(outdir.glob('so-backup-*.tar.gz'))
+    items = [(str(i + 1), str(p), '%s（%d KB）' % (p.name, p.stat().st_size // 1024))
+             for i, p in enumerate(cands)]
+    items.append((str(len(items) + 1), '__custom__', '手动输入备份文件路径'))
+    pick = ask_submenu('从备份回滚（%s）' % outdir, items, default='1' if cands else '0')
+    if not pick:
+        return None
+    if pick == '__custom__':
+        f = ask('备份文件绝对路径', transform=normalize_path,
+                hint='例如 /root/so-backup-20261213-120000.tar.gz')
+        return ['--file', f]
+    return ['--file', pick]
+
+
+def submenu_conf(_c):
+    pick = ask_submenu('配置查看与一致性审计', [
+        ('1', 'check', 'check  对比原版 soga 模板（检查缺键 / 自定义项）'),
+        ('2', 'show',  'show   打印当前配置（密钥自动脱敏）'),
+        ('3', 'keys',  'keys   列出所有配置键名'),
+        ('4', 'get',   'get    读取单个键的完整明文值（如 webapi_key）'),
+    ], default='1')
+    if not pick:
+        return None
+    if pick == 'get':
+        k = ask('键名（如 webapi_key / node_id / cert_file）', valid=r'[A-Za-z0-9_]+')
+        return ['get', k]
+    return [pick]
+
+
+def submenu_uninstall(c):
+    pick = ask_submenu('卸载本项目', [
+        ('1', 'keep',  '标准卸载（停服务 + 删程序/单元/hosts/nft，保留 %s 配置）' % c['inst_dir']),
+        ('2', 'purge', '彻底清理 --purge（连同 %s 与所有配置密钥一并删除）' % c['inst_dir']),
+    ], default='0')
+    if not pick:
+        return None
+    return ['--purge'] if pick == 'purge' else []
+
+
+SUBMENU_HANDLERS = {
+    'inst': submenu_inst,
+    'service': submenu_service,
+    'logs': submenu_logs,
+    'probe': submenu_probe,
+    'routes': submenu_routes,
+    'backup': submenu_backup,
+    'rollback': submenu_rollback,
+    'conf': submenu_conf,
+    'uninstall': submenu_uninstall,
+}
+
 
 def interactive(c):
     while True:
@@ -2287,44 +3510,57 @@ def interactive(c):
             print('  ' + col(D, '── %s %s' % (group, '─' * (38 - len(group)))))
             for num, name, desc in items:
                 print('   %s %s %s' % (col(B, num.rjust(2)), col(B, name.ljust(9)), desc))
-        print('    0 %s %s' % (col(B, 'quit'.ljust(9)), '退出'))
+        print('    0 %s %s' % (col(B, 'quit'.ljust(9)), '退出控制台（支持 0 / q / exit / Ctrl+C）'))
+        # 每次读取菜单选项前清掉终端残留按键，彻底杜绝耗时阶段误按 1 与下次 1 拼成 11 routes
+        flush_stdin()
         try:
-            sel = input('\n  so> ').strip()
+            sel = input('\n  so> ')
         except (EOFError, KeyboardInterrupt):
             print()
+            ok('已退出 so-console（随时执行 so-console 重新进入）')
             return 0
-        low = sel.lower()
-        if low in ('0', 'q', 'quit', 'exit'):
+        name, argv = parse_menu_input(sel)
+        if name == '__quit__':
+            ok('已退出 so-console（随时执行 so-console 重新进入）')
             return 0
-        if low in ('?', 'h', 'help'):
+        if name == '__help__':
             print(USAGE)
             continue
-        if not sel:
+        if not name:
             continue
-        name = None
-        for _, items in MENU:
-            for num, cmd_name, _desc in items:
-                if sel == num:
-                    name = cmd_name
-        if name is None:
-            parts = sel.split()
-            name = parts[0].lower() if parts else ''
-            argv = parts[1:]
-        else:
-            argv = []
-        # 只有「需要参数」的命令才追问；回车 = 直接执行（以前回车会再问一次，导致同一条命令跑两遍）
-        if name in NEEDS_ARG and not argv:
+        if name in SUBMENU_HANDLERS and not argv:
             try:
-                extra = input('  %s 参数（回车 = 交互/默认）: ' % name).split()
-            except (EOFError, KeyboardInterrupt):
+                sub_argv = SUBMENU_HANDLERS[name](c)
+            except Cancelled:
                 print()
+                warn('已取消，回到主菜单')
+                continue
+            if sub_argv is None:
+                warn('已返回主菜单')
+                continue
+            argv = sub_argv
+        elif name in NEEDS_ARG and not argv:
+            try:
+                flush_stdin()
+                extra = input('  ' + NEEDS_ARG[name]).strip()
+            except EOFError:
+                print()
+                ok('已退出 so-console（随时执行 so-console 重新进入）')
                 return 0
-            argv = argv + extra
+            except KeyboardInterrupt:
+                print()
+                warn('已取消，回到主菜单')
+                continue
+            if extra.lower() in ('0', 'q', 'b', 'back'):
+                warn('已返回主菜单')
+                continue
+            if extra:
+                argv = extra.split()
         try:
             dispatch(c, name, argv)
         except Cancelled:
             print()
-            warn('已取消，回到菜单')
+            warn('已取消，回到主菜单')
 
 
 # ══════════════════════════════════════════════════════════════ cli
@@ -2342,11 +3578,12 @@ def build_parser():
     pi.add_argument('--soga-key')
     pi.add_argument('--cert-mode', choices=['panel', 'self', 'file', 'http', 'dns'])
     pi.add_argument('--cert-domain')
+    pi.add_argument('--cert-dir')
     pi.add_argument('--cert-file')
     pi.add_argument('--cert-key')
     pi.add_argument('--dns-provider')
     pi.add_argument('--log-level', dest='log_level', choices=list(LOG_LEVELS),
-                    help='error（默认，只记错误）/ info（写审计流水，本地人数可读）')
+                    help='info（默认，可读本地人数）/ error（只记错误，极省磁盘）')
     pi.add_argument('--name', default='main')
     pi.add_argument('--dry-run', action='store_true')
     pi.add_argument('--no-probe', action='store_true')
@@ -2362,18 +3599,19 @@ def build_parser():
     pn.add_argument('--soga-key')
     pn.add_argument('--cert-mode', choices=['panel', 'self', 'file', 'http', 'dns'])
     pn.add_argument('--cert-domain')
+    pn.add_argument('--cert-dir')
     pn.add_argument('--cert-file')
     pn.add_argument('--cert-key')
     pn.add_argument('--dns-provider')
     pn.add_argument('--log-level', dest='log_level', choices=list(LOG_LEVELS),
-                    help='error（默认）/ info（本地人数可读）')
+                    help='info（默认，可读本地人数）/ error（只记错误）')
     pn.add_argument('--dry-run', action='store_true')
     pn.add_argument('--no-probe', action='store_true')
     pn.add_argument('--yes', '-y', action='store_true',
                     help='非交互删除实例时显式确认（inst remove <名字> --yes）')
 
     ps = sub.add_parser('service', add_help=False)
-    ps.add_argument('action', nargs='?', default='status',
+    ps.add_argument('action', nargs='?', default=None,
                     choices=['start', 'stop', 'restart', 'status'])
 
     pp = sub.add_parser('probe', add_help=False)
@@ -2416,7 +3654,7 @@ USAGE = """so-console %s · 一键部署与运维控制台
   部署：  so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <面板的 webapi_key>
   修复：  so-console install                 （无参数 = 向导，等同重装/修复）
   多机场：so-console inst new jp1 --node-id 13 --type vless --url https://panel2 --webapi-key <key>
-  TLS 证书：--cert-mode panel|self|file|http|dns [--cert-domain D] [--cert-file F --cert-key K] [--dns-provider P]
+  TLS 证书：--cert-mode panel|self|file|http|dns [--cert-domain D] [--cert-dir DIR | --cert-file F --cert-key K] [--dns-provider P]
   日常：  status / service restart / logs / logs 50 / users
   验证：  probe 3 | probe all | gate | doctor | verify
   配置：  conf check（与原版 soga 模板比对）| conf show | conf keys | conf get <键名>
@@ -2428,9 +3666,9 @@ USAGE = """so-console %s · 一键部署与运维控制台
 
 谁填什么
   客户：节点 ID、协议、面板地址(webapi_url)、面板通信密钥(webapi_key，必须与面板一致)
-  TLS 协议额外选：证书方式 panel|self|file|http|dns
-  自动：soga_key（授权密钥，本工程不校验）、证书落盘、hosts/nft/单元/端口/验证
-  固定：type=xboard api=webapi 间隔 60s；日志默认 log_level=error（--log-level info 才能读本地人数）
+  TLS 协议额外选：证书方式 panel|self|file|http|dns（file 支持直接填目录，如 /etc/soga3/）
+  自动：soga_key（授权密钥，本工程不校验）、纯 IPv6 NAT64、缺 nft/依赖库/sing-box-probe 自动补装、hosts/nft/单元/端口/验证
+  固定：type=xboard api=webapi 间隔 60s；日志默认 log_level=info（默认可读本地人数；极省磁盘用 --log-level error）
 
 配置文件：/etc/soga/soga.conf（机场/主控信息都在这）；so-console paths 可查真实路径
 证书细节：CONFIG.md §3

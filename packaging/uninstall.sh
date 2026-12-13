@@ -12,6 +12,7 @@
 #
 # 用法：soco-uninstall [--purge] [--yes]
 set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 PURGE=0
 YES=0
@@ -85,7 +86,7 @@ echo "  已删除"
 echo ""
 echo "=== 3. 删除程序文件 ==="
 rm -rf "$BIN_DIR"
-rm -f /usr/bin/soco /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
+rm -f /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soco /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
 echo "  已删除 ${BIN_DIR} 与辅助命令"
 
 echo ""

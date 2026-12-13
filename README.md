@@ -4,8 +4,9 @@ amd64 / arm64 节点一键部署与运维工具（支持 `ss` / `vless` / `vmess
 
 ## 环境要求
 
-- Debian 11/12/13 或 Ubuntu 22.04+（systemd、root、`curl`、`python3`）
+- Debian 11/12/13 或 Ubuntu 22.04+（systemd、root）
 - `x86_64`（≥1 GB 内存）或 `aarch64`（≥2 GB 内存），磁盘剩余 ≥350 MB
+- 缺 `nftables` / `openssl` / `iproute2` / `libjson-c5` / `sing-box-probe` 时自动补齐；纯 IPv6 服务器自动检测并配置 NAT64/DNS64
 
 ## 一键安装 / 更新
 
@@ -13,7 +14,12 @@ amd64 / arm64 节点一键部署与运维工具（支持 `ss` / `vless` / `vmess
 bash <(curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh)
 ```
 
-脚本会自动拉取最新代码、从 Release 下载对应架构二进制并校验 SHA256、同步运行脚本，随后进入交互控制台（选 `1 install` 填节点 ID、协议、面板地址、`webapi_key`）。
+> 纯 IPv6 机器若首次连 `raw.githubusercontent.com` 还不通，可先加一条 DNS64 再执行：
+> ```bash
+> echo 'nameserver 2001:67c:2b0::4' >> /etc/resolv.conf
+> bash <(curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh)
+> ```
+> 脚本随后会自动检测纯 IPv6 环境、固化可用 NAT64/DNS64（或自动切镜像）、补齐 `nft` 等系统依赖、下载对应架构二进制与 `sing-box-probe`、同步运行脚本并建全局命令 `so-console`，最后进入交互控制台（选 `1 install` 填节点 ID、协议、面板地址、`webapi_key`）。
 
 非交互直接安装：
 
@@ -22,20 +28,22 @@ curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh | bash
   install --node-id 12 --type ss --url https://panel.example.com --webapi-key <面板密钥>
 ```
 
-- TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`）需加证书参数：`--cert-mode panel|self|file|http|dns`（如 `--cert-mode self --cert-domain node.example.com`）
-- 环境变量：`SO_SKIP_PULL=1`（不更新代码）、`SO_SKIP_BIN=1`（不下载二进制）、`SO_FORCE_BIN=1`（强制覆盖二进制）
+- TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`）需加证书参数：`--cert-mode panel|self|file|http|dns`
+  - 自签：`--cert-mode self --cert-domain node.example.com`
+  - 已有证书（支持直接填目录自动识别）：`--cert-mode file --cert-domain vowa88.top --cert-dir /etc/soga3/`
+- 环境变量：`SO_SKIP_PULL=1`（不更新代码）、`SO_SKIP_BIN=1`（不下载二进制）、`SO_SKIP_PROBE_BIN=1`（不下载 `sing-box-probe`）、`SO_FORCE_BIN=1`（强制覆盖二进制）、`SO_GH_PROXY=https://...`（指定 GitHub 镜像）
 
 ## 常用命令
 
-入口：`/root/so/console/so-console`（可 `ln -sf /root/so/console/so-console /usr/local/bin/so-console`；另提供 `/usr/bin/soco` 与 `/usr/bin/soga` 兼容脚本）。
+入口：安装后自动创建全局命令 `so-console`（指向 `/root/so/console/so-console`；另提供 `/usr/bin/soco` 与 `/usr/bin/soga` 兼容脚本）。
 
 | 命令 | 说明 |
 |---|---|
 | `so-console` | 打开交互菜单 |
-| `so-console install [参数]` | 部署 / 修复（幂等，支持 `--log-level info`、`--dry-run`、`--no-probe`） |
+| `so-console install [参数]` | 部署 / 修复（幂等，默认 `log_level=info` 可读本地人数；支持 `--log-level error`、`--dry-run`、`--no-probe`） |
 | `so-console inst [new\|start\|stop\|restart\|log\|remove]` | 多机场多实例管理 |
-| `so-console status` / `service start\|stop\|restart` | 状态总览 / 主服务启停 |
-| `so-console logs [unit] [行数]` | 查看日志（默认 `log_level=error`） |
+| `so-console status` / `service [start\|stop\|restart]` | 状态总览 / 主服务启停 |
+| `so-console logs [unit] [行数]` | 查看日志（默认主服务最后 100 行） |
 | `so-console probe [3\|N\|all]` | 真实握手验证 |
 | `so-console gate` / `doctor` / `verify` | 600s 闸门自检 / 全量自检 / 指纹与适配层校验 |
 | `so-console users` / `routes` / `conf check` / `paths` | 用户数 / 分流只读 / 配置校验 / 真实路径 |

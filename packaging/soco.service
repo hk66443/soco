@@ -1,7 +1,7 @@
 [Unit]
 Description=soco (soga 2.18.1 backend + soco adapter, main instance)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target soco-licence-sink.service
+Wants=network-online.target soco-licence-sink.service
 
 [Service]
 Type=simple

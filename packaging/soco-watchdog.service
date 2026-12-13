@@ -1,5 +1,5 @@
 [Unit]
-Description=soco watchdog - real VLESS/REALITY handshake probe + auto restart on stall
+Description=soco watchdog - multi-protocol real handshake probe + auto restart on stall
 After=soco.service
 Wants=soco.service
 

@@ -2,7 +2,7 @@
 """多用户真实握手抽检：从面板取用户，逐个用 sing-box 客户端打本机节点。
 
 用法：probe_many.py <count> [--idx 1,50,89,91,100,150,200,300,400,497]
-协议自动识别：server_type=ss -> SS2022；vless -> VLESS+REALITY（参数从面板 config 拉）。
+协议自动识别：ss / vless(REALITY/TLS/明文) / vmess / trojan / anytls / hysteria(v1/v2)。
 """
 import base64
 import json
@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -45,11 +46,17 @@ def panel(conf, what):
         raise SystemExit('配置缺少 %s（conf=%s）' % (', '.join(missing), CONF))
     base = conf['webapi_url'].rstrip('/')
     node = conf['node_id']
-    stype = conf.get('server_type', 'vless')
-    node_type = {'ss': 'shadowsocks', 'v2ray': 'vmess'}.get(stype, stype)
+    stype = (conf.get('server_type') or 'vless').lower()
+    node_type = {'ss': 'shadowsocks', 'v2ray': 'vmess', 'hysteria2': 'hysteria'}.get(stype, stype)
+    tok = urllib.parse.quote(conf['webapi_key'], safe='')
     url = '%s/api/v1/server/UniProxy/%s?node_id=%s&node_type=%s&token=%s' % (
-        base, what, node, node_type, conf['webapi_key'])
-    out = subprocess.run(['curl', '-sS', '--max-time', '20', url], capture_output=True, text=True)
+        base, what, node, node_type, tok)
+    try:
+        out = subprocess.run(['curl', '-sS', '--connect-timeout', '8', '--max-time', '20',
+                              '--retry', '2', '--retry-delay', '1', url],
+                             capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        raise SystemExit('panel fetch timeout: %s' % base)
     if out.returncode != 0:
         raise SystemExit('panel fetch failed: %s' % out.stderr[:200])
     try:
@@ -114,7 +121,9 @@ def build_cfg(conf, node, user, port):
         raise SystemExit('面板用户缺少 uuid（%s 需要）；查面板用户表' % stype)
     sport = int(node['server_port'])
     tls = node.get('tls_settings') or {}
-    sni = tls.get('server_name') or node.get('host') or ''
+    if not isinstance(tls, dict):
+        tls = {}
+    sni = tls.get('server_name') or node.get('server_name') or node.get('host') or conf.get('cert_domain') or ''
 
     if stype == 'ss':
         if not node.get('cipher'):
@@ -123,7 +132,8 @@ def build_cfg(conf, node, user, port):
         if cipher.startswith('2022-'):
             if not node.get('server_key'):
                 raise SystemExit('面板 config 缺少 server_key（ss 节点）；查面板侧该节点的 ss 配置')
-            uk = base64.b64encode(str(uuid.UUID(user['uuid'])).encode('utf-8')[:32]).decode()
+            key_len = 16 if '128' in cipher else 32
+            uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:key_len]).decode()
             pw = node['server_key'] + ':' + uk
         else:
             pw = str(user['uuid'])
@@ -144,8 +154,41 @@ def build_cfg(conf, node, user, port):
         tr = _transport(node)
         if tr:
             out['transport'] = tr
-    else:
-        if node.get('tls') == 1 and not tls.get('public_key'):
+    elif stype == 'anytls':
+        out = {'type': 'anytls', 'tag': 'node', 'server': '127.0.0.1',
+               'server_port': sport, 'password': str(user['uuid']),
+               'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+    elif stype in ('hysteria', 'hysteria2'):
+        ver = int(node.get('version') or 2)
+        if ver == 1:
+            out = {'type': 'hysteria', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'auth_str': str(user['uuid']),
+                   'up_mbps': int(node.get('up_mbps') or 100),
+                   'down_mbps': int(node.get('down_mbps') or 100),
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if node.get('obfs'):
+                out['obfs'] = str(node['obfs'])
+        else:
+            out = {'type': 'hysteria2', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'password': str(user['uuid']),
+                   'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+            if int(node.get('up_mbps') or 0) > 0:
+                out['up_mbps'] = int(node['up_mbps'])
+            if int(node.get('down_mbps') or 0) > 0:
+                out['down_mbps'] = int(node['down_mbps'])
+            if node.get('obfs'):
+                out['obfs'] = {'type': str(node['obfs']),
+                               'password': str(node.get('obfs-password') or node.get('obfs_password') or '')}
+    elif stype == 'vless':
+        if node.get('tls') == 0 and not tls.get('public_key'):
+            out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
+                   'server_port': sport, 'uuid': user['uuid']}
+            if node.get('flow'):
+                out['flow'] = node['flow']
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+        elif node.get('tls') == 1 and not tls.get('public_key'):
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
                    'server_port': sport, 'uuid': user['uuid'],
                    'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
@@ -166,6 +209,8 @@ def build_cfg(conf, node, user, port):
                            'utls': {'enabled': True, 'fingerprint': 'chrome'},
                            'reality': {'enabled': True, 'public_key': tls.get('public_key'),
                                        'short_id': tls.get('short_id') or ''}}}
+    else:
+        raise SystemExit('暂不支持该协议的自动握手探测：%s' % stype)
     return {'log': {'level': 'error'},
             'inbounds': [{'type': 'socks', 'tag': 'in', 'listen': '127.0.0.1', 'listen_port': port}],
             'outbounds': [out], 'route': {'final': 'node'}}
@@ -240,20 +285,35 @@ def main():
                 p.chmod(0o600)      # 配置里有 server_key + uuid，别让同机其它用户读到
             except OSError:
                 pass
-            proc = subprocess.Popen([str(SBOX), 'run', '-c', str(p)],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+            errf = WORK / ('%d.err' % i)
+            with errf.open('wb') as ef:
+                proc = subprocess.Popen([str(SBOX), 'run', '-c', str(p)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=ef)
             procs.append(proc)
-            wait_port(port)          # 等它真的起来；起不来就直接判 FAIL，不再盲等固定 2 s
-            r = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
-                                '--max-time', '12', TRACE], capture_output=True, text=True)
-            good = r.returncode == 0 and 'ip=' in r.stdout
-            if good:
-                ok += 1
+            if not wait_port(port):
+                sb_err = ''
+                try:
+                    sb_err = errf.read_text(encoding='utf-8', errors='replace').strip().splitlines()[-1][:100]
+                except Exception:
+                    pass
+                fails.append((ix + 1, uid[:8], -2, ('sing-box 未就绪: ' + sb_err) if sb_err else 'sing-box 未就绪'))
+                print('  idx=%-4d id=%-6s uuid=%s FAIL (%s)'
+                      % (ix + 1, user.get('id', '?'), uid[:8], sb_err or 'sing-box not listening'))
             else:
-                fails.append((ix + 1, uid[:8], r.returncode, r.stderr.strip()[:60]))
-            print('  idx=%-4d id=%-6s uuid=%s %s' % (ix + 1, user.get('id', '?'), uid[:8],
-                                                     'OK' if good else 'FAIL'))
+                try:
+                    r = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
+                                        '--connect-timeout', '6', '--max-time', '12', TRACE],
+                                       capture_output=True, text=True, timeout=20)
+                except subprocess.TimeoutExpired:
+                    r = subprocess.CompletedProcess([], 124, '', 'timeout')
+                good = r.returncode == 0 and 'ip=' in r.stdout
+                if good:
+                    ok += 1
+                else:
+                    fails.append((ix + 1, uid[:8], r.returncode, r.stderr.strip()[:60]))
+                print('  idx=%-4d id=%-6s uuid=%s %s' % (ix + 1, user.get('id', '?'), uid[:8],
+                                                         'OK' if good else 'FAIL'))
             procs.remove(proc)
             proc.terminate()
             try:

@@ -63,25 +63,23 @@ python3 _ops/build_variantE.py     # 产物：soco-arm64.variantE
 
 > 无论哪条路，装完用 `so-console verify` 对一下指纹；指纹不符说明你拿到的不是验证过的版本。
 
-### 2.1 探测客户端（`probe` 用，建议装）
+### 2.1 探测客户端（`install.sh` / `so-console` 已自动安装）
 
-`probe` / `doctor` 的真实握手需要一个 sing-box 客户端，仓库不含（约 80 MB）。放到固定位置即可：
+`probe` / `doctor` / `soco-watchdog` 的真实握手需要 sing-box 客户端（≥ 1.12 支持 `anytls`）。`install.sh` 与 `so-console install` 会自动按当前架构下载安装到 `/usr/local/soco/sing-box-probe`；如需离线手工放置：
 
 ```bash
-# amd64
-curl -L -o /tmp/sb.tgz https://github.com/SagerNet/sing-box/releases/latest/download/sing-box-linux-amd64.tar.gz 2>/dev/null || \
-  echo "手动下载 sing-box（linux-amd64）后解包"
-# arm64 用 sing-box-linux-arm64.tar.gz
-
-tar xzf /tmp/sb.tgz -C /tmp
-install -m 755 /tmp/sing-box-*/sing-box /usr/local/soco/sing-box-probe
+# amd64（arm64 把 amd64 换成 arm64）
+curl -fsSL -o /var/tmp/sb.tgz https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz
+tar xzf /var/tmp/sb.tgz -C /var/tmp
+install -m 755 /var/tmp/sing-box-*/sing-box /usr/local/soco/sing-box-probe
+rm -rf /var/tmp/sb.tgz /var/tmp/sing-box-*
 
 /usr/local/soco/sing-box-probe version      # 能打印版本即可用
 ```
 
-> 你的发行版若自带 `sing-box` 包，也可以直接软链：
+> 你的发行版若自带 `sing-box`（≥ 1.12），也可以直接软链：
 > `ln -s "$(command -v sing-box)" /usr/local/soco/sing-box-probe`。
-> 没装这个客户端不影响节点本身运行，只是 `probe` / `doctor` 的握手项会显示 FAIL。
+> 缺客户端不影响节点本身运行，只是 `probe` / `doctor` 的握手项无法验证。
 
 ---
 
@@ -161,7 +159,7 @@ TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`，以及要自带证书�
 |---|---|
 | `type` / `api` | `xboard` / `webapi` |
 | `check_interval` / `submit_interval` | `60` / `60` |
-| **日志** | `log_level=error` —— **只记错误**，不刷流量流水 |
+| **日志** | `log_level=info`（默认）—— `status`/`users` 默认可直接看本地人数；极省磁盘可用 `--log-level error` |
 | 节点密钥 | **客户填**：面板节点详情里的 `webapi_key`（与 `so**_key` 同一串）；留空则本机随机生成（装完回填面板） |
 | 闸门 | hosts 4 条 + 本地 sink(`38443`) + nft `127.0.0.1:443→38443` |
 | 单元 | `soco.service` / `soco@.service` / sink / nft / watchdog 共 5 个 |
@@ -169,9 +167,9 @@ TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`，以及要自带证书�
 `install` 的 7 步（幂等，重复执行 = 修复）：
 
 ```
-[1/7] 环境预检        root、systemctl、ss、nft、curl、openssl、二进制
-[2/7] 目录与二进制     /usr/local/soco + licence/ + 权限 0755/0600，拷探针与 watchdog
-[3/7] 写入配置         log_level=error，密钥写入
+[1/7] 环境预检        root、systemctl、ss、nft、curl、openssl、二进制（缺包/缺依赖库自动补齐）
+[2/7] 目录与二进制     /usr/local/soco + licence/ + 权限 0755/0600，拷探针与 watchdog，建 /usr/local/bin/so-console
+[3/7] 写入配置         默认 log_level=info，密钥与证书写入（file 模式支持填目录自动识别）
 [4/7] 授权 sink        自签证书 + hosts 4 条 + sink 38443
 [5/7] systemd 单元     5 个 + daemon-reload + enable
 [6/7] 启动与状态       active / pid / restarts / 业务端口

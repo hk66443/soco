@@ -13,6 +13,7 @@
 # 实例隔离：每个实例独立 log_file_dir、ip_user_cache_save_dir、access_log_dir，
 # 避免同机多实例共用 /etc/soga 下的日志与 IP-用户缓存文件互相覆盖。
 set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; PLAIN='\033[0m'
 SOCo_BIN="${SOCO_BIN:-/usr/local/soco/soco}"
@@ -216,17 +217,17 @@ cmd_update() {
     UPDATE_TMP=$(mktemp -d)
     local tmp="$UPDATE_TMP"
     case "$src" in
-        http://*|https://*) curl -fsSL "$src" -o "$tmp/soco" || { err "下载失败"; exit 1; } ;;
+        http://*|https://*) curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 --retry-delay 2 --retry-connrefused "$src" -o "$tmp/soco" || { err "下载失败"; exit 1; } ;;
         *) cp -f "$src" "$tmp/soco" ;;
     esac
     chmod +x "$tmp/soco"
     "$tmp/soco" -v >/dev/null 2>&1 || { err "新二进制无法运行（-v 失败）"; exit 1; }
     local ts; ts=$(date +%Y%m%d%H%M%S)
     cp -a "$SOCo_BIN" "$SOCo_BIN.bak.$ts"
-    install -m755 "$tmp/soco" "$SOCo_BIN"
+    cp -f "$tmp/soco" "$SOCo_BIN.new.$$" && chmod 755 "$SOCo_BIN.new.$$" && mv -f "$SOCo_BIN.new.$$" "$SOCo_BIN"
     if [[ -n "${2:-}" && -f "${2}" ]]; then
         cp -a "$SOCo_LIB" "$SOCo_LIB.bak.$ts"
-        install -m700 "$2" "$SOCo_LIB"
+        cp -f "$2" "$SOCo_LIB.new.$$" && chmod 600 "$SOCo_LIB.new.$$" && mv -f "$SOCo_LIB.new.$$" "$SOCo_LIB"
     fi
     systemctl restart soco >/dev/null 2>&1 || true
     for n in $(names); do systemctl restart "soco@$n" >/dev/null 2>&1 || true; done
@@ -249,7 +250,7 @@ cmd_uninstall() {
     rm -f "$UNIT_DIR/soco.service" "$UNIT_DIR/soco@.service" "$UNIT_DIR/soco-watchdog.service" \
           "$UNIT_DIR/soco-licence-sink.service" "$UNIT_DIR/soco-sink-redirect.service" \
           "$UNIT_DIR/soco-routes-guard.service" "$UNIT_DIR/soco-routes-guard.path" \
-          /usr/bin/soco /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
+          /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soco /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
     rm -f "$UNIT_DIR"/*.target.wants/soco*.service "$UNIT_DIR"/*.target.wants/soco-routes-guard.path
     rm -rf /usr/local/soco
     systemctl daemon-reload 2>/dev/null || true

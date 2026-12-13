@@ -12,6 +12,7 @@
 #      若只有 /etc/soco/soco.conf，会复制成 /etc/soga/soga.conf（已有则不动）；
 #   5. 多实例目录 /etc/soga/instances/<name>/ 用于隔离日志与缓存。
 set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; PLAIN='\033[0m'
 ok()   { echo -e "${GREEN}$*${PLAIN}"; }
@@ -46,7 +47,7 @@ trap cleanup_tmp EXIT
 fetch() { # fetch <src> <dst>
     local src="$1" dst="$2"
     case "$src" in
-        http://*|https://*) curl -fsSL "$src" -o "$dst" || return 1 ;;
+        http://*|https://*) curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 --retry-delay 2 --retry-connrefused "$src" -o "$dst" || return 1 ;;
         *) cp -f "$src" "$dst" || return 1 ;;
     esac
 }
