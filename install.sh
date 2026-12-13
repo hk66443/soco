@@ -250,11 +250,11 @@ ensure_github_v6() {
         say "== 直连 GitHub 失败，尝试自动探测 GitHub 镜像…"
     fi
 
-    # 兜底：探测支持 IPv6/双栈的 GitHub 镜像前缀
+    # 兜底：探测支持 IPv6/双栈的 GitHub 镜像前缀（用 GET 64 字节而非 HEAD，兼容禁用 HEAD 的镜像）
     local p
     for p in "${GH_MIRRORS[@]}"; do
-        if curl -fsSI --connect-timeout 4 --max-time 8 \
-                "${p}https://raw.githubusercontent.com/${REPO}/${BRANCH}/README.md" >/dev/null 2>&1; then
+        if curl -fsSL --connect-timeout 4 --max-time 8 -r 0-63 \
+                "${p}https://raw.githubusercontent.com/${REPO}/${BRANCH}/README.md" -o /dev/null 2>/dev/null; then
             GH_PROXY="$p"
             say "   已自动切换 GitHub 镜像：${GH_PROXY}"
             return 0
@@ -401,6 +401,7 @@ else
     cur=""
     case "$0" in
         */*) cur="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")" ;;
+        *)   [ -f "$0" ] && cur="$(pwd)/$0" ;;
     esac
     tar_excl=""
     if [ -n "$cur" ] && [ -f "${DEST}/install.sh" ] \
@@ -477,7 +478,7 @@ elif [ "$need_bin" = "1" ]; then
     mkdir -p "$BIN_DIR"
     need_mb=350
     avail_mb=$(df -Pm "$(dirname "$BIN_DIR")" 2>/dev/null | awk 'NR==2{print $4}')
-    if [ -n "${avail_mb:-}" ] && [ "$avail_mb" -lt "$need_mb" ]; then
+    if [[ "${avail_mb:-}" =~ ^[0-9]+$ ]] && [ "$avail_mb" -lt "$need_mb" ]; then
         die "磁盘空间不足：$(dirname "$BIN_DIR") 只剩 ${avail_mb} MB，装这套二进制至少要 ${need_mb} MB
    先清理：du -sh /tmp/* /root/* | sort -h | tail"
     fi
@@ -550,8 +551,8 @@ elif [ "$need_sb" = "1" ]; then
     if curl_fetch_gh "$raw_sb_url" "${tmpsb}/sb.tgz" 240 1 \
        && tar xzf "${tmpsb}/sb.tgz" -C "$tmpsb" 2>/dev/null; then
         sb_bin="$(find "$tmpsb" -maxdepth 2 -type f -name 'sing-box' -print -quit)"
-        if [ -n "$sb_bin" ] && atomic_install_file 755 "$sb_bin" "${BIN_DIR}/sing-box-probe" \
-           && "${BIN_DIR}/sing-box-probe" version >/dev/null 2>&1; then
+        if [ -n "$sb_bin" ] && chmod 755 "$sb_bin" && "$sb_bin" version >/dev/null 2>&1 \
+           && atomic_install_file 755 "$sb_bin" "${BIN_DIR}/sing-box-probe"; then
             say "   sing-box-probe: $("${BIN_DIR}/sing-box-probe" version 2>/dev/null | awk 'NR==1' || true)"
         else
             say "   ! sing-box-probe 解包/校验失败（不影响主服务运行，可稍后重试或手动放入 ${BIN_DIR}/sing-box-probe）"

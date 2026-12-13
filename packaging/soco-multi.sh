@@ -185,12 +185,18 @@ cmd_rename() {
 cmd_ctl() { # start|stop|restart|enable|disable
     local act="$1" name="${2:-}"
     ensure_layout
-    if [[ "$act" == "start" || "$act" == "restart" ]]; then
+    if [[ "$act" == "stop" && -z "$name" ]]; then
+        # 停主服务时同步停 watchdog，防止 90 秒后被自动拉起
+        systemctl stop soco-watchdog >/dev/null 2>&1 || true
+    elif [[ "$act" == "start" || "$act" == "restart" ]]; then
         systemctl start soco-licence-sink soco-sink-redirect >/dev/null 2>&1 || true
     fi
     if [[ -z "$name" ]]; then
         systemctl "$act" soco >/dev/null 2>&1 || true
         for n in $(names); do systemctl "$act" "soco@$n" >/dev/null 2>&1 || true; done
+        if [[ "$act" == "start" || "$act" == "restart" ]] && systemctl is-enabled soco-watchdog >/dev/null 2>&1; then
+            systemctl start soco-watchdog >/dev/null 2>&1 || true
+        fi
         ok "已对所有实例执行 $act"
         return
     fi
@@ -209,8 +215,10 @@ cmd_log() {
     fi
     [[ -f "$(conf_of "$name")" ]] || { err "实例不存在: $name"; exit 1; }
     local d; d=$(get_kv "$(conf_of "$name")" log_file_dir)
-    local logfile
-    logfile=$(ls -1t "$d"/soga-*.log 2>/dev/null | head -n1 || true)
+    local logfile=""
+    if [[ -n "$d" && -d "$d" ]]; then
+        logfile=$(ls -1t "$d"/soga-*.log 2>/dev/null | awk 'NR==1' || true)
+    fi
     if [[ -n "$logfile" ]]; then
         tail -n 1000 $fflag "$logfile"
     else
@@ -244,7 +252,7 @@ cmd_update() {
     [[ -n "$src" ]] || { err "用法: soco update <本地文件|http(s)://...> [libsoco路径]"; exit 1; }
     # 临时目录必须收：以前只 mktemp 不删，每 update 一次就在 /tmp 留一份带二进制/私钥的目录。
     # 用全局变量 + 顶层 EXIT trap（函数内的 trap 在函数返回后就看不到 local 变量了）
-    UPDATE_TMP=$(mktemp -d)
+    UPDATE_TMP=$(mktemp -d /var/tmp/soco-upd.XXXXXX 2>/dev/null || mktemp -d)
     local tmp="$UPDATE_TMP"
     case "$src" in
         http://*|https://*) curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 --retry-delay 2 --retry-connrefused "$src" -o "$tmp/soco" || { err "下载失败"; exit 1; } ;;
@@ -369,7 +377,7 @@ menu() {
     msg "  soco version                       - 版本"
 }
 
-cmd_version() { "$SOCo_BIN" -v 2>/dev/null | head -n1; }
+cmd_version() { "$SOCo_BIN" -v 2>/dev/null | awk 'NR==1' || true; }
 
 main() {
     need_root

@@ -73,7 +73,7 @@ mkdir -p "$DST_DIR" "$CONF_DIR" "$CONF_DIR/instances"
 
 # 1. 二进制
 if [[ -n "$BIN_SRC" ]]; then
-    tmp=$(mktemp); TMP_FILES+=("$tmp")
+    tmp=$(mktemp /var/tmp/soco-bin.XXXXXX 2>/dev/null || mktemp); TMP_FILES+=("$tmp")
     fetch "$BIN_SRC" "$tmp" || { err "获取 soco 失败: $BIN_SRC"; exit 1; }
     chmod +x "$tmp"
     "$tmp" -v >/dev/null 2>&1 || { err "新 soco 无法执行（-v 失败），可能是架构不匹配"; exit 1; }
@@ -88,7 +88,7 @@ fi
 
 # 2. 适配层
 if [[ -n "$LIB_SRC" ]]; then
-    tmp=$(mktemp); TMP_FILES+=("$tmp")
+    tmp=$(mktemp /var/tmp/soco-bin.XXXXXX 2>/dev/null || mktemp); TMP_FILES+=("$tmp")
     fetch "$LIB_SRC" "$tmp" || { err "获取 libsoco.so 失败: $LIB_SRC"; exit 1; }
     if [[ -f "$LIB" ]]; then cp -a "$LIB" "$LIB.bak.$(date +%Y%m%d%H%M%S)"; fi
     atomic_put 600 "$tmp" "$LIB"; rm -f "$tmp"

@@ -331,7 +331,19 @@ def cfg_load():
 
 def cfg_save(d):
     CFG.parent.mkdir(parents=True, exist_ok=True)
-    CFG.write_text(''.join('%s=%s\n' % (k, v) for k, v in d.items()), encoding='utf-8')
+    tmp = CFG.with_name('.' + CFG.name + '.tmp.%d' % os.getpid())
+    try:
+        tmp.write_text(''.join('%s=%s\n' % (k, v) for k, v in d.items()), encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp), str(CFG))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def sh(cmd, timeout=180, env=None):
@@ -375,6 +387,15 @@ def deploy_lock():
         except OSError:
             continue
     return None
+
+
+def _release_lock(lk):
+    """显式释放 deploy_lock() 返回的文件锁句柄。"""
+    if hasattr(lk, 'close'):
+        try:
+            lk.close()
+        except OSError:
+            pass
 
 
 def out(cmd):
@@ -831,7 +852,7 @@ def det_port(c):
     conf = Path(c['conf'])
     if conf.is_file():
         m = re.findall(r'^(?:listen_port|local_port|server_port|listen)\s*=\s*(\d+)',
-                       conf.read_text(errors='replace'), re.M)
+                       conf.read_text(encoding='utf-8', errors='replace'), re.M)
         if m:
             return m[0]
     for p in parse_ss_ports(out(['ss', '-lntu'])):
@@ -865,7 +886,7 @@ def human_size(path):
 
 def key_of(path, name, default=''):
     try:
-        for ln in Path(path).read_text(errors='replace').splitlines():
+        for ln in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
             if ln.split('=', 1)[0].strip() == name:
                 return ln.split('=', 1)[1].strip()
     except OSError:
@@ -1178,8 +1199,21 @@ def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='m
         body += ('\n# 以下键不在原版模板里（沿用你原有配置或实例隔离目录，install 不会丢）\n'
                  + '\n'.join(extras) + '\n')
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding='utf-8')
-    os.chmod(path, 0o600)
+    tmp = path.with_name('.' + path.name + '.tmp.%d' % os.getpid())
+    old_umask = os.umask(0o077)
+    try:
+        tmp.write_text(body, encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp), str(path))
+    finally:
+        os.umask(old_umask)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return path
 
 
@@ -1264,8 +1298,11 @@ def _cert_dir_scan(directory, domain=''):
             return False
         n = p.name.lower()
         st = _stem_of(p).lstrip('_.').lstrip('*.')
-        return st == target or n.startswith(target + '.') or n.startswith('_.' + target + '.') \
-            or target in n
+        return (st == target or st.endswith('.' + target)
+                or n.startswith(target + '.')
+                or n.startswith('_.' + target + '.')
+                or n.startswith('*.' + target + '.')
+                or ('_' + target + '.') in n)
 
     # 1) 精确域名匹配  2) 父域通配匹配
     for target in (dom, parent_dom):
@@ -1393,19 +1430,32 @@ def self_cert(cert_dir, domain):
     cert_dir = Path(cert_dir)
     cert_dir.mkdir(parents=True, exist_ok=True)
     crt, key = cert_dir / 'cert.pem', cert_dir / 'key.pem'
-    want_cn = (domain or 'localhost').strip()
+    want_cn = (clean_input(domain) or 'localhost').strip('[]')
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{1,253}', want_cn):
+        raise RuntimeError('自签证书域名/CN 含非法字符：%s' % want_cn)
     if crt.is_file() and key.is_file():
         rc_sub, sub = sh(['openssl', 'x509', '-in', str(crt), '-noout', '-subject'], timeout=15)
         rc_val, _ = sh(['openssl', 'x509', '-in', str(crt), '-noout', '-checkend', '2592000'], timeout=15)
-        if rc_sub == 0 and rc_val == 0 and ('CN = %s' % want_cn in sub or 'CN=%s' % want_cn in sub):
+        if rc_sub == 0 and rc_val == 0 and re.search(r'CN\s*=\s*%s(?:\s*,|\s*$)' % re.escape(want_cn), sub):
             return str(crt), str(key)
+    is_ip = False
+    try:
+        socket.inet_pton(socket.AF_INET, want_cn)
+        is_ip = True
+    except OSError:
+        try:
+            socket.inet_pton(socket.AF_INET6, want_cn)
+            is_ip = True
+        except OSError:
+            pass
+    san = ('IP:%s' if is_ip else 'DNS:%s') % want_cn
     tmp_crt = cert_dir / ('.cert.pem.tmp.%d' % os.getpid())
     tmp_key = cert_dir / ('.key.pem.tmp.%d' % os.getpid())
     try:
         rc, s = sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
                     '-keyout', str(tmp_key), '-out', str(tmp_crt),
                     '-subj', '/CN=%s' % want_cn,
-                    '-addext', 'subjectAltName=DNS:%s' % want_cn])
+                    '-addext', 'subjectAltName=%s' % san])
         if rc != 0:
             raise RuntimeError('生成自签证书失败: %s' % s[:120])
         os.chmod(tmp_key, 0o600)
@@ -1502,15 +1552,21 @@ def _apply_dns64_system(ns1, ns2=''):
             new_lines.append('nameserver %s # soco-nat64' % ns2)
         new_lines.extend(old_lines)
         body = '\n'.join(new_lines) + '\n'
-        tmp = rc_path.with_name('.resolv.conf.so-tmp')
-        tmp.write_text(body, encoding='utf-8')
-        os.chmod(tmp, 0o644)
+        tmp = rc_path.with_name('.resolv.conf.so-tmp.%d' % os.getpid())
         try:
-            os.replace(str(tmp), str(rc_path))
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            rc_path.write_text(body, encoding='utf-8')
-            os.chmod(rc_path, 0o644)
+            tmp.write_text(body, encoding='utf-8')
+            os.chmod(tmp, 0o644)
+            try:
+                os.replace(str(tmp), str(rc_path))
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                rc_path.write_text(body, encoding='utf-8')
+                os.chmod(rc_path, 0o644)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         if shutil.which('resolvectl'):
             sh(['resolvectl', 'flush-caches'], timeout=10)
         return True
@@ -1544,8 +1600,9 @@ def ensure_github_reachability():
                     ok('已自动配置 NAT64/DNS64（%s），GitHub 可通过 IPv6 访问' % ns1)
                     return True, ''
     for p in GH_MIRRORS:
-        rc_m, _ = sh(['curl', '-fsSI', '--connect-timeout', '4', '--max-time', '8',
-                      p + 'https://raw.githubusercontent.com/hk66443/soco/main/README.md'], timeout=15)
+        rc_m, _ = sh(['curl', '-fsSL', '--connect-timeout', '4', '--max-time', '8', '-r', '0-63',
+                      p + 'https://raw.githubusercontent.com/hk66443/soco/main/README.md',
+                      '-o', os.devnull], timeout=15)
         if rc_m == 0:
             ok('直连 GitHub 不可达，已自动使用镜像：%s' % p)
             return True, p
@@ -1620,23 +1677,23 @@ def ensure_probe_client(ctx):
         if not found:
             warn('sing-box 压缩包内未找到 sing-box 二进制')
             return cur
-        # 原子替换：避免覆盖正在运行的 sing-box-probe 时触发 ETXTBSY (Text file busy)
+        # 先对临时副本校验可执行与版本 >= 1.12，通过后再原子替换（绝不把已有正常客户端覆盖坏）
         dst = bd / 'sing-box-probe'
         tmp_dst = bd / ('.sing-box-probe.new.%d' % os.getpid())
         try:
             shutil.copy2(str(found), str(tmp_dst))
             os.chmod(tmp_dst, 0o755)
+            if not _singbox_version_ok(tmp_dst):
+                warn('下载的 sing-box-probe 无法执行或版本不符（保留现有客户端）')
+                return cur
             os.replace(str(tmp_dst), str(dst))
         finally:
             try:
                 tmp_dst.unlink(missing_ok=True)
             except OSError:
                 pass
-        if _singbox_version_ok(dst):
-            ok('已自动安装探测客户端 → %s' % dst)
-            return dst
-        warn('安装后的 sing-box-probe 无法执行（架构不匹配？）')
-        return cur
+        ok('已自动安装探测客户端 → %s' % dst)
+        return dst
     finally:
         shutil.rmtree(str(td), ignore_errors=True)
 
@@ -1843,7 +1900,11 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     else:
         cert_dir = (bd / 'cert') if main_inst else (bd / 'cert' / name)
         if cert.get('mode') == 'self':
-            cf, kf = self_cert(cert_dir, cert.get('domain') or '')
+            try:
+                cf, kf = self_cert(cert_dir, cert.get('domain') or '')
+            except (RuntimeError, OSError) as e:
+                step(i, n_steps, '写入配置（主控信息 + 证书）', 'fail', str(e))
+                return 3
             cert['cert_file'], cert['key_file'] = cf, kf
             cert['mode'] = 'file'
             ok('自签证书 → %s' % cf)
@@ -1895,9 +1956,13 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     else:
         scrt, skey = bd / 'licence' / 'cert.pem', bd / 'licence' / 'key.pem'
         if not (scrt.is_file() and skey.is_file()):
-            sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3',
-                '-keyout', str(skey), '-out', str(scrt), '-subj', '/CN=%s' % LICENCE_HOSTS[0],
-                '-addext', 'subjectAltName=DNS:%s' % LICENCE_HOSTS[0]])
+            rc_lic, out_lic = sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3',
+                                  '-keyout', str(skey), '-out', str(scrt), '-subj', '/CN=%s' % LICENCE_HOSTS[0],
+                                  '-addext', 'subjectAltName=DNS:%s' % LICENCE_HOSTS[0]], timeout=30)
+            if rc_lic != 0 or not (scrt.is_file() and skey.is_file()):
+                step(i, n_steps, '授权 sink + hosts + nft', 'fail',
+                     '生成 sink 证书失败：%s' % (out_lic.strip()[:100] or ('rc=%d' % rc_lic)))
+                return 4
             os.chmod(skey, 0o600)
         try:
             added_h, dedup_h = ensure_hosts_entries('/etc/hosts', LICENCE_HOSTS)
@@ -1974,9 +2039,19 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         # 否则 even with info，console 也读不到 current user num（本地人数永远 '-'）
         log_max = 'warning' if lvl == 'error' else 'info'
         for uname, tpl in UNITS.items():
-            (us / uname).write_text(
-                tpl.format(bin_dir=ctx['bin_dir'], inst_dir=ctx['inst_dir'], log_max=log_max),
-                encoding='utf-8')
+            utarget = us / uname
+            utmp = us / ('.%s.tmp.%d' % (uname, os.getpid()))
+            try:
+                utmp.write_text(
+                    tpl.format(bin_dir=ctx['bin_dir'], inst_dir=ctx['inst_dir'], log_max=log_max),
+                    encoding='utf-8')
+                os.chmod(utmp, 0o644)
+                os.replace(str(utmp), str(utarget))
+            finally:
+                try:
+                    utmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         sh(['systemctl', 'daemon-reload'])
         sh(['systemctl', 'enable', 'soco-licence-sink.service', 'soco-sink-redirect.service',
             'soco-routes-guard.path'])
@@ -2273,10 +2348,6 @@ def wizard_target(ctx):
 # ══════════════════════════════════════════════════════════════ commands
 def cmd_install(c, a):
     wizard_key, cert = '', None
-    lk = deploy_lock()
-    if lk is None:
-        bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
-        return 2
     has_args = bool(getattr(a, 'node_id', None) and getattr(a, 'url', None))
     if not has_args and not sys.stdin.isatty():
         # 管道 / CI / `curl … | bash` 场景没有 TTY：明确告知怎么给参数，别让向导读 EOF
@@ -2301,7 +2372,10 @@ def cmd_install(c, a):
                 % stype)
             warn('例：--cert-mode self（本机自签）｜--cert-mode file --cert-dir /etc/soga3/')
             return 2
-        cert = cert_from_args(a, stype, c)
+        cert, cerr = cert_from_args(a, stype, c, validate=True)
+        if cerr:
+            bad(cerr)
+            return 2
     else:
         node_id, stype, url, wizard_key, cert = wizard_target(c)
     raw_name = clean_input(getattr(a, 'name', None) or 'main') or 'main'
@@ -2313,43 +2387,68 @@ def cmd_install(c, a):
         if name_err:
             bad(name_err)
             return 2
-    conf_path = Path(c['conf']) if name == 'main' else Path(c['inst_dir']) / ('%s.conf' % name)
-    # 面板密钥优先级：--webapi-key > 向导里贴的 > 已有配置沿用 > 本机随机（并提示回填面板）
-    key = normalize_key(getattr(a, 'webapi_key', None) or wizard_key or '')
-    key_src = 'panel' if key else ''
-    if not key and conf_path.is_file():
-        old = key_of(conf_path, 'webapi_key')
-        if old:
-            key, key_src = old, 'reuse'
-            ok('检测到已有配置，沿用原 webapi_key（重跑不会换 key）')
-    if not key:
-        key, key_src = secrets.token_hex(16), 'auto'
-    soga_key, sk_src = reuse_or_new_soga_key(a, conf_path)
-    if sk_src == 'reuse':
-        ok('沿用已有 soga_key（重跑不会换授权密钥）')
-    return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
-                  dry=getattr(a, 'dry_run', False),
-                  probe_after=not getattr(a, 'no_probe', False), key_src=key_src,
-                  log_level=getattr(a, 'log_level', None))
+    # 收集完交互输入后再拿写锁（并在 finally 确定性释放），避免向导等待输入期间阻塞其它运维命令
+    lk = deploy_lock()
+    if lk is None:
+        bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
+        return 2
+    try:
+        conf_path = Path(c['conf']) if name == 'main' else Path(c['inst_dir']) / ('%s.conf' % name)
+        # 面板密钥优先级：--webapi-key > 向导里贴的 > 已有配置沿用 > 本机随机（并提示回填面板）
+        key = normalize_key(getattr(a, 'webapi_key', None) or wizard_key or '')
+        key_src = 'panel' if key else ''
+        if not key and conf_path.is_file():
+            old = key_of(conf_path, 'webapi_key')
+            if old:
+                key, key_src = old, 'reuse'
+                ok('检测到已有配置，沿用原 webapi_key（重跑不会换 key）')
+        if not key:
+            key, key_src = secrets.token_hex(16), 'auto'
+        soga_key, sk_src = reuse_or_new_soga_key(a, conf_path)
+        if sk_src == 'reuse':
+            ok('沿用已有 soga_key（重跑不会换授权密钥）')
+        return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
+                      dry=getattr(a, 'dry_run', False),
+                      probe_after=not getattr(a, 'no_probe', False), key_src=key_src,
+                      log_level=getattr(a, 'log_level', None))
+    finally:
+        _release_lock(lk)
 
 
-def cert_from_args(a, stype, c):
-    """非交互：根据 --cert-* 拼证书配置（自动清洗空格/引号/域名，支持 --cert-dir 或 --cert-file 传目录）。"""
+def cert_from_args(a, stype, c, validate=False):
+    """非交互：根据 --cert-* 拼证书配置（自动清洗空格/引号/域名，支持 --cert-dir 或 --cert-file 传目录）。
+
+    validate=True 时返回 (cert_dict_or_None, err_msg) 并校验各模式必填参数；
+    validate=False（向后兼容旧单测调用）直接返回 cert_dict_or_None。
+    """
     mode = getattr(a, 'cert_mode', None)
     if stype == 'ss' or not mode:
-        return None
+        return (None, '') if validate else None
     raw_dom = getattr(a, 'cert_domain', '') or ''
     dom, derr = normalize_domain(raw_dom) if raw_dom.strip() else ('', '')
+    if validate and raw_dom.strip() and derr:
+        return None, '--cert-domain 非法：%s' % derr
     cert_file = normalize_path(getattr(a, 'cert_file', '') or getattr(a, 'cert_dir', '') or '')
     key_file = normalize_path(getattr(a, 'cert_key', '') or '')
+    dns_prov = clean_input(getattr(a, 'dns_provider', '') or '').lower()
+    if validate:
+        if mode == 'http' and not dom:
+            return None, '--cert-mode http 必须指定 --cert-domain <域名>'
+        if mode == 'dns':
+            if not dom:
+                return None, '--cert-mode dns 必须指定 --cert-domain <域名>'
+            if not dns_prov:
+                return None, '--cert-mode dns 必须指定 --dns-provider <提供商，如 cloudflare>'
+        if mode == 'file' and not cert_file:
+            return None, '--cert-mode file 必须指定 --cert-dir <目录> 或 --cert-file <证书路径>'
     cert = {'mode': mode, 'domain': dom if not derr else clean_input(raw_dom),
             'cert_file': cert_file,
             'key_file': key_file,
-            'dns_provider': clean_input(getattr(a, 'dns_provider', '') or '').lower()}
+            'dns_provider': dns_prov}
     if mode in ('http', 'dns', 'self') and not cert['cert_file']:
         cert['cert_file'] = str(Path(c['bin_dir']) / 'cert' / 'cert.pem')
         cert['key_file'] = str(Path(c['bin_dir']) / 'cert' / 'key.pem')
-    return cert
+    return (cert, '') if validate else cert
 
 
 # ══════════════════════════════════════════════════════════════ commands
@@ -2364,7 +2463,7 @@ def cmd_status(c, _a):
                                             out(['systemctl', 'show', svc, '-p', 'NRestarts', '--value'])))
     if pid and pid not in ('0', ''):
         raw = out(['ps', '-o', 'etime=,rss=,pcpu=', '-p', pid]).split()
-        if len(raw) >= 3:
+        if len(raw) >= 3 and raw[1].isdigit():
             kv('运行时长/内存/CPU', '%s / %d MB / CPU %s%%' % (raw[0], int(raw[1]) // 1024, raw[2]))
         else:
             kv('运行时长/内存/CPU', ' '.join(raw) or '-')
@@ -2407,10 +2506,18 @@ def cmd_service(c, a):
     if act == 'status':
         return cmd_status(c, a)
     head('%s %s' % (act, svc))
-    if act != 'stop':
+    if act == 'stop':
+        # 停主服务时先停 watchdog，防止 90 秒后 watchdog 把用户主动停掉的 soco 自动拉起来
+        if svc_state('soco-watchdog') == 'active':
+            sh(['systemctl', 'stop', 'soco-watchdog.service'])
+            ok('已同步停止 soco-watchdog（避免自动拉起已停用的主服务）')
+    else:
         for u in ('soco-licence-sink', 'soco-sink-redirect'):
             sh(['systemctl', 'start', u])
     rc, s = sh(['systemctl', act, svc + '.service'])
+    if rc != 0:
+        bad(s.strip() or ('systemctl %s %s 失败（rc=%d）' % (act, svc, rc)))
+        return 1
     ok(s.strip() or 'done')
     if act in ('start', 'restart'):
         # 以前固定 sleep 2 就打 status：soco 实测要 10–19 s 才监听，用户看到 DOWN 会以为重启失败
@@ -2424,6 +2531,8 @@ def cmd_service(c, a):
             ok(':%s 已就绪' % port)
         else:
             warn('端口还没起来（实测就绪 10–19 s），稍后 so-console status / logs 看一眼')
+        if out(['systemctl', 'is-enabled', 'soco-watchdog.service']) == 'enabled':
+            sh(['systemctl', 'start', 'soco-watchdog.service'])
     else:
         time.sleep(1)
     return cmd_status(c, a)
@@ -2526,7 +2635,7 @@ def cmd_probe(c, a):
             warn('探针尾部输出：')
             for ln in tail[-3:]:
                 print('    ' + ln[:140])
-    if total_n is not None and idx and total_ok == total_n and total_n < int(n):
+    if total_n is not None and idx and n.isdigit() and total_ok == total_n and total_n < int(n):
         warn('只测了 %d 个：索引越界（超出面板用户数）的会被跳过' % total_n)
     kv('退出码', rc)
     kv('耗时', '%ds' % round(time.time() - t0))
@@ -2922,19 +3031,20 @@ def _routes_apply(c, area, user_uuid, yes=False):
         ok('流媒体分流已生效：%s（%s:%d）' % (area['name'], area['domain'], area['port']))
         return 0
     finally:
-        if hasattr(lk, 'close'):
-            try:
-                lk.close()
-            except OSError:
-                pass
+        _release_lock(lk)
 
 
 def _infer_area_from_routes_file(rp, st):
     """当 state 仅有 area_name（如从 nfu 迁移）而缺 domain/port 时，从现有 routes.toml 提取首出站。"""
     if st.get('domain') and st.get('port'):
-        return {'name': st.get('area_name') or st['domain'],
-                'domain': st['domain'], 'port': int(st['port']),
-                'cipher': st.get('cipher') or 'chacha20-ietf-poly1305'}
+        try:
+            prt = int(str(st['port']).strip())
+            if 1 <= prt <= 65535:
+                return {'name': st.get('area_name') or st['domain'],
+                        'domain': st['domain'], 'port': prt,
+                        'cipher': st.get('cipher') or 'chacha20-ietf-poly1305'}
+        except (TypeError, ValueError):
+            pass
     if not rp.is_file():
         return None
     t = rp.read_text(encoding='utf-8', errors='replace')
@@ -3078,11 +3188,7 @@ def cmd_routes(c, a):
             _restart_soco_for_routes(c)
             return 0
         finally:
-            if hasattr(lk, 'close'):
-                try:
-                    lk.close()
-                except OSError:
-                    pass
+            _release_lock(lk)
 
     head('流媒体分流')
     if st.get('area_name') or st.get('uuid'):
@@ -3153,10 +3259,6 @@ def cmd_inst(c, a):
         return 0
     if act in ('new', 'deploy'):
         head('新增实例')
-        lk = deploy_lock()
-        if lk is None:
-            bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
-            return 2
         name = getattr(a, 'name', None)
         if not name:
             if not sys.stdin.isatty():
@@ -3186,37 +3288,57 @@ def cmd_inst(c, a):
             if stype in TLS_PROTOS and not getattr(a, 'cert_mode', None):
                 bad('%s 实例需要证书：加 --cert-mode panel|self|file|http|dns' % stype)
                 return 2
-            wkey, cert = '', cert_from_args(a, stype, c)
+            cert, cerr = cert_from_args(a, stype, c, validate=True)
+            if cerr:
+                bad(cerr)
+                return 2
+            wkey = ''
         else:
             if not sys.stdin.isatty():
                 bad('非交互模式必须给 --node-id 与 --url（或去掉参数走交互向导）')
                 return 2
             node_id, stype, url, wkey, cert = wizard_target(c)
-        raw_arg_key = normalize_key(getattr(a, 'webapi_key', None) or '')
-        wkey = normalize_key(wkey)
-        key = raw_arg_key or wkey or secrets.token_hex(16)
-        key_src = 'panel' if (raw_arg_key or wkey) else 'auto'
-        if not raw_arg_key and not wkey:
-            # 实例重跑同样不该换面板密钥：已有实例配置就沿用
-            inst_conf = Path(c['inst_dir']) / ('%s.conf' % name)
-            if inst_conf.is_file():
-                old_k = key_of(inst_conf, 'webapi_key')
-                if old_k:
-                    key, key_src = old_k, 'reuse'
-        soga_key, sk_src = reuse_or_new_soga_key(a, Path(c['inst_dir']) / ('%s.conf' % name))
-        if sk_src == 'reuse':
-            ok('沿用已有 soga_key（重跑不会换授权密钥）')
-        return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
-                      dry=getattr(a, 'dry_run', False),
-                      probe_after=not getattr(a, 'no_probe', False), key_src=key_src,
-                      log_level=getattr(a, 'log_level', None))
+        lk = deploy_lock()
+        if lk is None:
+            bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
+            return 2
+        try:
+            if (d / ('%s.conf' % name)).exists():
+                bad('实例 %s 已存在（先 inst remove 或换名字）' % name)
+                return 1
+            raw_arg_key = normalize_key(getattr(a, 'webapi_key', None) or '')
+            wkey = normalize_key(wkey)
+            key = raw_arg_key or wkey or secrets.token_hex(16)
+            key_src = 'panel' if (raw_arg_key or wkey) else 'auto'
+            if not raw_arg_key and not wkey:
+                # 实例重跑同样不该换面板密钥：已有实例配置就沿用
+                inst_conf = Path(c['inst_dir']) / ('%s.conf' % name)
+                if inst_conf.is_file():
+                    old_k = key_of(inst_conf, 'webapi_key')
+                    if old_k:
+                        key, key_src = old_k, 'reuse'
+            soga_key, sk_src = reuse_or_new_soga_key(a, Path(c['inst_dir']) / ('%s.conf' % name))
+            if sk_src == 'reuse':
+                ok('沿用已有 soga_key（重跑不会换授权密钥）')
+            return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
+                          dry=getattr(a, 'dry_run', False),
+                          probe_after=not getattr(a, 'no_probe', False), key_src=key_src,
+                          log_level=getattr(a, 'log_level', None))
+        finally:
+            _release_lock(lk)
     if act in ('start', 'stop', 'restart', 'log', 'remove', 'enable', 'disable'):
         name = getattr(a, 'name', None)
         if not name:
             if not sys.stdin.isatty():
                 bad('非交互模式必须给实例名：so-console inst %s <名字>' % act)
                 return 2
-            name = ask('实例名', valid=r'[a-z0-9_]{2,16}')
+            name = ask('实例名', valid=r'[a-z0-9_]{2,16}',
+                       transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower())
+        main_stem = Path(c['conf']).stem
+        name, name_err = normalize_inst_name(name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
+            return 2
         sv = inst_service(c, name)
         if not (d / ('%s.conf' % name)).exists() and act not in ('enable', 'disable'):
             bad('实例 %s 不存在（so-console inst list）' % name)
@@ -3236,22 +3358,28 @@ def cmd_inst(c, a):
             if lk is None:
                 bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
                 return 2
-            sh(['systemctl', 'disable', '--now', sv])   # --now 会同时 stop，不会留僵尸进程
-            (d / ('%s.conf' % name)).unlink(missing_ok=True)
-            shutil.rmtree(Path(c['inst_dir']) / 'instances' / name, ignore_errors=True)  # 实例私有日志目录
-            shutil.rmtree(Path(c['bin_dir']) / 'cert' / name, ignore_errors=True)        # 实例私有自签证书目录
-            sh(['systemctl', 'daemon-reload'])
-            ok('已删除 %s' % name)
+            try:
+                sh(['systemctl', 'disable', '--now', sv])   # --now 会同时 stop，不会留僵尸进程
+                (d / ('%s.conf' % name)).unlink(missing_ok=True)
+                shutil.rmtree(Path(c['inst_dir']) / 'instances' / name, ignore_errors=True)  # 实例私有日志目录
+                shutil.rmtree(Path(c['bin_dir']) / 'cert' / name, ignore_errors=True)        # 实例私有自签证书目录
+                sh(['systemctl', 'daemon-reload'])
+                ok('已删除 %s' % name)
+            finally:
+                _release_lock(lk)
         else:
             lk = deploy_lock()
             if lk is None:
                 bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
                 return 2
-            if act in ('start', 'restart'):
-                for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
-                    sh(['systemctl', 'start', dep_u])
-            sh(['systemctl', act, sv])
-            ok('%s %s → %s' % (act, name, svc_state(sv)))
+            try:
+                if act in ('start', 'restart'):
+                    for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+                        sh(['systemctl', 'start', dep_u])
+                sh(['systemctl', act, sv])
+                ok('%s %s → %s' % (act, name, svc_state(sv)))
+            finally:
+                _release_lock(lk)
         return cmd_inst(c, argparse.Namespace(action='list'))
     bad('用法：inst list|new|start|stop|restart|log|remove')
     return 2
@@ -3290,7 +3418,15 @@ def cmd_backup(c, a):
     if keep is None:
         # 一份备份 ~70 MB（二进制 82 M + 探针 76 M，压缩后 70 M）。默认只留最近 3 份，
         # 以前默认不清理 —— 客户跑几个月就把 /root 撑满，最后连 install 都写不进。
-        keep = '3'
+        keep = 3
+    try:
+        keep_n = int(keep)
+    except (TypeError, ValueError):
+        bad('--keep 必须是非负整数：%s' % keep)
+        return 2
+    if keep_n < 0:
+        bad('--keep 不能为负数（0 = 不清理）：%d' % keep_n)
+        return 2
     ts = time.strftime('%Y%m%d-%H%M%S')
     outdir = Path(os.environ.get('SO_BACKUP_DIR') or '/root')
     try:
@@ -3299,6 +3435,7 @@ def cmd_backup(c, a):
         bad('备份目录不可写：%s（%s）' % (outdir, e))
         return 1
     dst = outdir / ('so-backup-%s.tar.gz' % ts)
+    tmp_dst = outdir / ('.so-backup-%s.tmp.%d' % (ts, os.getpid()))
     try:
         free_mb = shutil.disk_usage(str(outdir)).free // (1024 * 1024)
         if free_mb < 200:
@@ -3307,6 +3444,7 @@ def cmd_backup(c, a):
                  % (outdir, free_mb))
     except OSError:
         pass
+    old_umask = os.umask(0o077)
     try:
         def _skip(ti):
             # 别把上一次的备份/编译缓存打进新备份：否则每备份一次都变大一截。
@@ -3320,28 +3458,33 @@ def cmd_backup(c, a):
                 return None
             return ti
 
-        with tarfile.open(dst, 'w:gz') as t:
+        with tarfile.open(tmp_dst, 'w:gz') as t:
             for p in (c['bin_dir'], c['inst_dir']):
                 if Path(p).exists():
                     t.add(p, filter=_skip)
+        try:
+            tmp_dst.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp_dst), str(dst))
     except (OSError, tarfile.TarError) as e:
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
         bad('打包失败：%s' % e)
         return 1
-    try:
-        # 备份里有 soga_key / webapi_key / licence 私钥：默认 umask 022 会写成 644，
-        # 同机其它用户能读。收紧到 600。
-        dst.chmod(0o600)
-    except OSError:
-        pass
+    finally:
+        os.umask(old_umask)
     ok('%s（%d KB）' % (dst, dst.stat().st_size // 1024))
-    if keep:
+    if keep_n > 0:
         olds = sorted(outdir.glob('so-backup-*.tar.gz'))
-        for old in olds[:-int(keep)] if int(keep) > 0 else []:
+        for old in olds[:-keep_n]:
             old.unlink(missing_ok=True)
             kv('已清理', old.name)
     left = sorted(outdir.glob('so-backup-*.tar.gz'))
     kv('现有备份', '%d 个（%s）' % (len(left), outdir))
-    kv('保留策略', '最近 %s 份（--keep N 调整，--keep 0 = 不清理）' % keep)
+    kv('保留策略', ('最近 %d 份（--keep N 调整，--keep 0 = 不清理）' % keep_n) if keep_n > 0 else '不自动清理（--keep 0）')
     return 0
 
 
@@ -3386,115 +3529,125 @@ def cmd_rollback(c, a):
     if lk is None:
         bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
         return 2
-    # tar 成员名不带前导 /，这里统一成无前导 / 的规范形式再比
-    allowed = tuple(posixpath.normpath(str(Path(p))).lstrip('/')
-                    for p in (c['bin_dir'], c['inst_dir']))
-
-    def _member_ok(name):
-        """成员名必须规范化后仍落在允许目录内：挡住 ../、绝对路径、相对根。"""
-        if not name or name.startswith('/') or name.startswith('~'):
-            return False
-        parts = name.split('/')
-        if '..' in parts:
-            return False
-        real = posixpath.normpath(name.lstrip('./')).lstrip('/')
-        if real in ('.', ''):
-            return False
-        return any(real == a or real.startswith(a + '/') for a in allowed)
-
     try:
-        with tarfile.open(pick, 'r:gz') as t:
-            members = t.getmembers()
-    except (OSError, tarfile.TarError) as e:
-        bad('备份打不开：%s' % e)
-        return 3
-    bads = [m.name for m in members if not _member_ok(m.name)]
-    if bads:
-        # 前缀匹配会被 `usr/local/soco/../tmp/x` 绕过；这里按规范化后的真实路径判
-        bad('备份里有 %d 条路径不安全（穿越 / 越界 / 绝对路径，例：%s），拒绝解包（只允许 %s）'
-            % (len(bads), bads[0], ' / '.join(allowed)))
-        return 4
-    # 只接受「完整的 so 备份」：必须含 bin_dir/soco 且体积像样（真包 82 MB）。
-    # 否则随便一个小 tar（比如 4 字节的 soco）就能把主程序覆盖掉——2026-11-27 实测踩过。
-    want_soco = posixpath.normpath(str(Path(c['bin_dir']) / 'soco')).lstrip('/')
-    soco_m = [m for m in members
-              if posixpath.normpath(m.name.lstrip('./')).lstrip('/') == want_soco]
-    if not soco_m or soco_m[0].size < 1_000_000:
-        bad('这不是一份完整的 so 备份：%s（%s 字节）；拒绝覆盖'
-            % ('缺 soco' if not soco_m else 'soco 只有 %d' % soco_m[0].size, want_soco))
-        warn('要恢复就先用 so-console backup 生成备份，别手工塞 tar（或 --file 指向错文件了）')
-        return 4
+        # tar 成员名不带前导 /，这里统一成无前导 / 的规范形式再比
+        allowed = tuple(posixpath.normpath(str(Path(p))).lstrip('/')
+                        for p in (c['bin_dir'], c['inst_dir']))
 
-    # 先停 watchdog，再停主服务与全部运行中的多实例，避免解包途中被 watchdog 拉起或因占用触发 ETXTBSY
-    wd_was_active = svc_state('soco-watchdog') == 'active'
-    active_insts = [n for n in _list_inst_names(c) if svc_state(inst_service(c, n)) == 'active']
-    if wd_was_active:
-        sh(['systemctl', 'stop', 'soco-watchdog'])
-    sh(['systemctl', 'stop', c['service']])
-    for iname in active_insts:
-        sh(['systemctl', 'stop', inst_service(c, iname)])
-    # 解包前先 unlink 可执行二进制，彻底规避任何残留进程映射导致的 Text file busy
-    for bname in ('soco', 'libsoco.so', 'sing-box-probe'):
+        def _member_ok(name):
+            """成员名必须规范化后仍落在允许目录内：挡住 ../、绝对路径、相对根。"""
+            if not name or name.startswith('/') or name.startswith('~'):
+                return False
+            parts = name.split('/')
+            if '..' in parts:
+                return False
+            real = posixpath.normpath(name.lstrip('./')).lstrip('/')
+            if real in ('.', ''):
+                return False
+            return any(real == a or real.startswith(a + '/') for a in allowed)
+
         try:
-            (Path(c['bin_dir']) / bname).unlink(missing_ok=True)
+            with tarfile.open(pick, 'r:gz') as t:
+                members = t.getmembers()
+        except (OSError, tarfile.TarError) as e:
+            bad('备份打不开：%s' % e)
+            return 3
+        bads = [m.name for m in members if not _member_ok(m.name)]
+        if bads:
+            # 前缀匹配会被 `usr/local/soco/../tmp/x` 绕过；这里按规范化后的真实路径判
+            bad('备份里有 %d 条路径不安全（穿越 / 越界 / 绝对路径，例：%s），拒绝解包（只允许 %s）'
+                % (len(bads), bads[0], ' / '.join(allowed)))
+            return 4
+        # 只接受「完整的 so 备份」：必须含 bin_dir/soco 且体积像样（真包 82 MB）。
+        # 否则随便一个小 tar（比如 4 字节的 soco）就能把主程序覆盖掉——2026-11-27 实测踩过。
+        member_paths = {posixpath.normpath(m.name.lstrip('./')).lstrip('/') for m in members}
+        want_soco = posixpath.normpath(str(Path(c['bin_dir']) / 'soco')).lstrip('/')
+        soco_m = [m for m in members
+                  if posixpath.normpath(m.name.lstrip('./')).lstrip('/') == want_soco]
+        if not soco_m or soco_m[0].size < 1_000_000:
+            bad('这不是一份完整的 so 备份：%s（%s 字节）；拒绝覆盖'
+                % ('缺 soco' if not soco_m else 'soco 只有 %d' % soco_m[0].size, want_soco))
+            warn('要恢复就先用 so-console backup 生成备份，别手工塞 tar（或 --file 指向错文件了）')
+            return 4
+
+        # 先停 watchdog，再停主服务与全部运行中的多实例，避免解包途中被 watchdog 拉起或因占用触发 ETXTBSY
+        wd_was_active = svc_state('soco-watchdog') == 'active'
+        active_insts = [n for n in _list_inst_names(c) if svc_state(inst_service(c, n)) == 'active']
+        if wd_was_active:
+            sh(['systemctl', 'stop', 'soco-watchdog'])
+        sh(['systemctl', 'stop', c['service']])
+        for iname in active_insts:
+            sh(['systemctl', 'stop', inst_service(c, iname)])
+        # 仅当备份里确实包含该二进制时才先 unlink（防止老备份不含 sing-box-probe 却把现有的删掉）
+        for bname in ('soco', 'libsoco.so', 'sing-box-probe'):
+            rel_b = posixpath.normpath(str(Path(c['bin_dir']) / bname)).lstrip('/')
+            if rel_b in member_paths:
+                try:
+                    (Path(c['bin_dir']) / bname).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            with tarfile.open(pick, 'r:gz') as t:
+                for m in t.getmembers():
+                    if m.issym() or m.islnk():
+                        continue                      # 符号/硬链接一律不落盘
+                    if not _member_ok(m.name):
+                        continue
+                    try:
+                        try:
+                            t.extract(m, '/', filter='data')     # python >= 3.12
+                        except TypeError:
+                            t.extract(m, '/')                   # python 3.9/3.10/3.11（成员已校验）
+                    except (OSError, tarfile.TarError) as e:
+                        warn('跳过 %s：%s' % (m.name, e))
+        except (OSError, tarfile.TarError) as e:
+            bad('解包失败：%s（服务保持停止，请手动处理）' % e)
+            return 3
+        got = Path(c['bin_dir']) / 'soco'
+        if not got.is_file() or got.stat().st_size < 1_000_000:
+            bad('回滚后 %s 不正常（%s 字节）；请手动处理或重新 SO_FORCE_BIN=1 装二进制'
+                % (got, got.stat().st_size if got.exists() else 0))
+            return 5
+        try:
+            bd_p = Path(c['bin_dir'])
+            for ex in ('soco', 'sing-box-probe', 'probe_many.py', 'soco-watchdog.py', 'routes-guard.py'):
+                if (bd_p / ex).is_file():
+                    os.chmod(bd_p / ex, 0o755)
+            if (bd_p / 'licence' / 'sink.py').is_file():
+                os.chmod(bd_p / 'licence' / 'sink.py', 0o755)
+            if (bd_p / 'libsoco.so').is_file():
+                os.chmod(bd_p / 'libsoco.so', 0o600)
+            for cf in Path(c['inst_dir']).glob('*.conf'):
+                os.chmod(cf, 0o600)
         except OSError:
             pass
-    try:
-        with tarfile.open(pick, 'r:gz') as t:
-            for m in t.getmembers():
-                if m.issym() or m.islnk():
-                    continue                      # 符号/硬链接一律不落盘
-                if not _member_ok(m.name):
-                    continue
-                try:
-                    try:
-                        t.extract(m, '/', filter='data')     # python >= 3.12
-                    except TypeError:
-                        t.extract(m, '/')                   # python 3.9/3.10/3.11（成员已校验）
-                except (OSError, tarfile.TarError) as e:
-                    warn('跳过 %s：%s' % (m.name, e))
-    except (OSError, tarfile.TarError) as e:
-        bad('解包失败：%s（服务保持停止，请手动处理）' % e)
-        return 3
-    got = Path(c['bin_dir']) / 'soco'
-    if not got.is_file() or got.stat().st_size < 1_000_000:
-        bad('回滚后 %s 不正常（%s 字节）；请手动处理或重新 SO_FORCE_BIN=1 装二进制'
-            % (got, got.stat().st_size if got.exists() else 0))
-        return 5
-    try:
-        os.chmod(got, 0o755)
-        libf = Path(c['bin_dir']) / 'libsoco.so'
-        if libf.is_file():
-            os.chmod(libf, 0o600)
-        for cf in Path(c['inst_dir']).glob('*.conf'):
-            os.chmod(cf, 0o600)
-    except OSError:
-        pass
-    for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
-        sh(['systemctl', 'start', dep_u])
-    sh(['systemctl', 'start', c['service']])
-    for iname in active_insts:
-        if (Path(c['inst_dir']) / ('%s.conf' % iname)).is_file():
-            sh(['systemctl', 'start', inst_service(c, iname)])
-    if wd_was_active:
-        sh(['systemctl', 'start', 'soco-watchdog'])
-    # 回滚后同样要等端口就绪：以前 start 完立刻打状态，用户看到 DOWN 以为回滚失败
-    st = svc_state(c['service'])
-    if st != 'active':
-        warn('已恢复 %s，但服务状态是 %s（没在跑）；so-console logs %s 40 看原因'
-             % (pick.name, st, c['service']))
-        return cmd_status(c, a)
-    port = ''
-    for _ in range(24):
-        time.sleep(1.5)
-        port = port_of_service(c['service']) or det_port(c)
+        for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+            sh(['systemctl', 'start', dep_u])
+        sh(['systemctl', 'start', c['service']])
+        for iname in active_insts:
+            if (Path(c['inst_dir']) / ('%s.conf' % iname)).is_file():
+                sh(['systemctl', 'start', inst_service(c, iname)])
+        if wd_was_active:
+            sh(['systemctl', 'start', 'soco-watchdog'])
+        # 回滚后同样要等端口就绪：以前 start 完立刻打状态，用户看到 DOWN 以为回滚失败
+        st = svc_state(c['service'])
+        if st != 'active':
+            warn('已恢复 %s，但服务状态是 %s（没在跑）；so-console logs %s 40 看原因'
+                 % (pick.name, st, c['service']))
+            return cmd_status(c, a)
+        port = ''
+        for _ in range(24):
+            time.sleep(1.5)
+            port = port_of_service(c['service']) or det_port(c)
+            if port and port_listening(port):
+                break
         if port and port_listening(port):
-            break
-    if port and port_listening(port):
-        ok('已恢复 %s（:%s 已就绪）' % (pick.name, port))
-    else:
-        warn('已恢复 %s，但 :%s 还没监听；稍后 so-console status / logs 看一眼' % (pick.name, port or '-'))
-    return cmd_status(c, a)
+            ok('已恢复 %s（:%s 已就绪）' % (pick.name, port))
+        else:
+            warn('已恢复 %s，但 :%s 还没监听；稍后 so-console status / logs 看一眼' % (pick.name, port or '-'))
+        return cmd_status(c, a)
+    finally:
+        _release_lock(lk)
 
 
 def cmd_verify(c, _a):
@@ -3523,7 +3676,7 @@ def cmd_verify(c, _a):
         fails += 1
     u = Path('/etc/systemd/system/%s.service' % c['service'])
     if u.is_file():
-        for ln in u.read_text().splitlines():
+        for ln in u.read_text(encoding='utf-8', errors='replace').splitlines():
             if ln.startswith(('ExecStart', 'Environment')):
                 kv('unit', ln[:60])
     else:
@@ -3546,6 +3699,7 @@ def cmd_doctor(c, _a):
     miss, _extra, _diff = conf_check(c, quiet=True)
     mlibs = libsoco_missing_libs(bd / 'libsoco.so')
     dport = det_port(c)
+    jlog = journal(c['service'])
     rows = [
         ('二进制 soco', (bd / 'soco').is_file(), '按 DEPLOY §2 放置'),
         ('适配层 libsoco.so', (bd / 'libsoco.so').is_file() and not mlibs,
@@ -3563,8 +3717,8 @@ def cmd_doctor(c, _a):
         ('routes 守卫 active', svc_state('soco-routes-guard.path') == 'active',
          'so-console install'),
         ('hosts 授权域名', hosts_has_all(read_hosts(), LICENCE_HOSTS), 'so-console install'),
-        ('10 分钟无 key 错误', journal(c['service']).count('soga key') == 0, 'so-console gate'),
-        ('10 分钟无认证失败', journal(c['service']).count('auth failed') == 0, '查面板 key'),
+        ('10 分钟无 key 错误', jlog.count('soga key') == 0, 'so-console gate'),
+        ('10 分钟无认证失败', jlog.count('auth failed') == 0, '查面板 key'),
         ('适配层已加载', 'libsoco' in out(['cat', '/proc/%s/maps' % (main_pid(c['service']) or '0')]),
          'so-console install'),
         ('握手客户端 sing-box-probe', probe_client(c) is not None, 'so-console install 自动补装'),
@@ -3698,99 +3852,101 @@ def cmd_uninstall(c, a):
     if lk is None:
         bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
         return 2
-
-    fails = 0
-    # 凡是磁盘存在 unit 文件、wants 软链、或 systemd 当前 loaded/active 的单元全部停用
-    us_dir = Path('/etc/systemd/system')
-    wants = us_dir / 'multi-user.target.wants'
-    present = []
-    for u in units:
-        if (us_dir / u).exists() or (wants / u).exists() or svc_state(u) in ('active', 'activating', 'reloading', 'failed'):
-            present.append(u)
-    for u in present:
-        sh(['systemctl', 'stop', u])
-        sh(['systemctl', 'disable', u])
-    for pat in ('soco*.service', 'soco*.path', 'soco*.timer', 'soga*.service'):
-        for f in Path('/etc/systemd/system').glob(pat):
-            try:
-                f.unlink()
-            except OSError as e:
-                warn('删不掉 %s：%s' % (f, e))
-                fails += 1
-        for f in Path('/etc/systemd/system').glob('*.target.wants/' + pat):
-            try:
-                f.unlink(missing_ok=True)
-            except OSError:
-                pass
-    shutil.rmtree('/etc/systemd/system/soga.service.d', ignore_errors=True)
-    sh(['systemctl', 'daemon-reload'])
-    sh(['systemctl', 'reset-failed'])
-    ok('已停服务并删除单元')
-
-    # 按可执行路径杀残留（不要 pkill -f：模式串会出现在自己的命令行里）
-    killed = 0
-    for pid_dir in Path('/proc').iterdir():
-        if not pid_dir.name.isdigit():
-            continue
-        try:
-            exe = os.readlink(str(pid_dir / 'exe'))
-        except OSError:
-            continue
-        if exe.startswith(str(Path(c['bin_dir']))) or '/usr/local/soga/' in exe:
-            try:
-                os.kill(int(pid_dir.name), 9)
-                killed += 1
-            except OSError:
-                pass
-    kv('清理残留进程', '%d 个' % killed)
-
-    for d in dirs:
-        shutil.rmtree(str(d), ignore_errors=True)
-        if d.exists():
-            warn('删不掉 %s（权限？）' % d)
-            fails += 1
-    for f in ('/var/log/soco-watchdog.log', '/var/log/soco-watchdog.log.1',
-              '/var/log/soco-routes-guard.log', '/var/tmp/soco-watchdog-sbox.err',
-              '/var/lock/soco-routes-guard.lock',
-              '/usr/local/bin/so-console', '/usr/bin/so-console', '/usr/bin/soco', '/usr/bin/soga',
-              '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
-        try:
-            Path(f).unlink(missing_ok=True)
-        except OSError:
-            pass
-    for g in ('/tmp/probe-multi-*', '/var/tmp/probe-multi-*', '/var/tmp/so-bin.*',
-              '/var/tmp/so-clone.*', '/var/tmp/so-src.*', '/var/tmp/so-sb.*', '/var/tmp/so-resolv.*'):
-        for p in Path('/').glob(g.lstrip('/')):
-            if p.is_dir():
-                shutil.rmtree(str(p), ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-    ok('已删除目录与日志')
-
-    # hosts：只删本项目加的 4 条（原子写回，见 strip_hosts_lines 的说明）
     try:
-        removed = strip_hosts_lines('/etc/hosts', LICENCE_HOSTS)
-        kv('hosts', '删除 %d 条授权域名' % removed if removed else '无本项目条目')
-    except OSError as e:
-        warn('/etc/hosts 处理失败：%s' % e)
-        fails += 1
+        fails = 0
+        # 凡是磁盘存在 unit 文件、wants 软链、或 systemd 当前 loaded/active 的单元全部停用
+        us_dir = Path('/etc/systemd/system')
+        wants = us_dir / 'multi-user.target.wants'
+        present = []
+        for u in units:
+            if (us_dir / u).exists() or (wants / u).exists() or svc_state(u) in ('active', 'activating', 'reloading', 'failed'):
+                present.append(u)
+        for u in present:
+            sh(['systemctl', 'stop', u])
+            sh(['systemctl', 'disable', u])
+        for pat in ('soco*.service', 'soco*.path', 'soco*.timer', 'soga*.service'):
+            for f in Path('/etc/systemd/system').glob(pat):
+                try:
+                    f.unlink()
+                except OSError as e:
+                    warn('删不掉 %s：%s' % (f, e))
+                    fails += 1
+            for f in Path('/etc/systemd/system').glob('*.target.wants/' + pat):
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        shutil.rmtree('/etc/systemd/system/soga.service.d', ignore_errors=True)
+        sh(['systemctl', 'daemon-reload'])
+        sh(['systemctl', 'reset-failed'])
+        ok('已停服务并删除单元')
 
-    # nft：只删本项目自己的链/遗留表，**ip nat 表本身保留**（docker/iptables 也用这张表）
-    for cmd in nft_uninstall_cmds():
-        sh(cmd)
-    if 'redir' in out(['nft', 'list', 'chain', 'ip', 'nat', 'redir']):
-        warn('nft 链 ip nat redir 还在（可能被别的组件按同名重建了，手工确认下）')
-    kv('nft', '已删本项目链 ip nat redir / 遗留表 ip soco_sink（ip nat 表保留）')
+        # 按可执行路径杀残留（不要 pkill -f：模式串会出现在自己的命令行里）
+        killed = 0
+        for pid_dir in Path('/proc').iterdir():
+            if not pid_dir.name.isdigit():
+                continue
+            try:
+                exe = os.readlink(str(pid_dir / 'exe'))
+            except OSError:
+                continue
+            if exe.startswith(str(Path(c['bin_dir']))) or '/usr/local/soga/' in exe:
+                try:
+                    os.kill(int(pid_dir.name), 9)
+                    killed += 1
+                except OSError:
+                    pass
+        kv('清理残留进程', '%d 个' % killed)
 
-    left_units = [u for u in units if (Path('/etc/systemd/system') / u).exists()]
-    kv('剩余单元', ', '.join(left_units) or '无')
-    kv('剩余目录', ', '.join(str(d) for d in dirs if d.exists()) or '无')
-    say('')
-    if fails or left_units:
-        bad('卸载未完全成功（见上面的警告）')
-        return 1
-    ok('卸载完成%s' % ('（配置已一并删除）' if purge else '（配置保留在 %s）' % c['inst_dir']))
-    return 0
+        for d in dirs:
+            shutil.rmtree(str(d), ignore_errors=True)
+            if d.exists():
+                warn('删不掉 %s（权限？）' % d)
+                fails += 1
+        for f in ('/var/log/soco-watchdog.log', '/var/log/soco-watchdog.log.1',
+                  '/var/log/soco-routes-guard.log', '/var/tmp/soco-watchdog-sbox.err',
+                  '/var/lock/soco-routes-guard.lock',
+                  '/usr/local/bin/so-console', '/usr/bin/so-console', '/usr/bin/soco', '/usr/bin/soga',
+                  '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
+            try:
+                Path(f).unlink(missing_ok=True)
+            except OSError:
+                pass
+        for g in ('/tmp/probe-multi-*', '/var/tmp/probe-multi-*', '/var/tmp/so-bin.*',
+                  '/var/tmp/so-clone.*', '/var/tmp/so-src.*', '/var/tmp/so-sb.*', '/var/tmp/so-resolv.*'):
+            for p in Path('/').glob(g.lstrip('/')):
+                if p.is_dir():
+                    shutil.rmtree(str(p), ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+        ok('已删除目录与日志')
+
+        # hosts：只删本项目加的 4 条（原子写回，见 strip_hosts_lines 的说明）
+        try:
+            removed = strip_hosts_lines('/etc/hosts', LICENCE_HOSTS)
+            kv('hosts', '删除 %d 条授权域名' % removed if removed else '无本项目条目')
+        except OSError as e:
+            warn('/etc/hosts 处理失败：%s' % e)
+            fails += 1
+
+        # nft：只删本项目自己的链/遗留表，**ip nat 表本身保留**（docker/iptables 也用这张表）
+        for cmd in nft_uninstall_cmds():
+            sh(cmd)
+        if 'redir' in out(['nft', 'list', 'chain', 'ip', 'nat', 'redir']):
+            warn('nft 链 ip nat redir 还在（可能被别的组件按同名重建了，手工确认下）')
+        kv('nft', '已删本项目链 ip nat redir / 遗留表 ip soco_sink（ip nat 表保留）')
+
+        left_units = [u for u in units if (Path('/etc/systemd/system') / u).exists()]
+        kv('剩余单元', ', '.join(left_units) or '无')
+        kv('剩余目录', ', '.join(str(d) for d in dirs if d.exists()) or '无')
+        say('')
+        if fails or left_units:
+            bad('卸载未完全成功（见上面的警告）')
+            return 1
+        ok('卸载完成%s' % ('（配置已一并删除）' if purge else '（配置保留在 %s）' % c['inst_dir']))
+        return 0
+    finally:
+        _release_lock(lk)
 
 
 def cmd_paths(c, _a):
@@ -3853,16 +4009,20 @@ def conf_check(c, path=None, quiet=False):
 
 
 def cmd_conf(c, a):
-    path = Path(a.path or c['conf'])
+    raw_p = normalize_path(a.path) if getattr(a, 'path', None) else ''
+    path = Path(raw_p or c['conf'])
     if a.action == 'get':
         # `conf get webapi_key`：键名可能落在 path 位置参数上（位置参数被 show/check 复用）
-        k = (getattr(a, 'key', None) or '').strip()
-        if a.path and not Path(a.path).is_file():
+        k = clean_input(getattr(a, 'key', None) or '')
+        if raw_p and not Path(raw_p).is_file():
             path = Path(c['conf'])            # 第一个位置参数不是文件 → 当作键名
-            k = k or a.path.strip()
+            k = k or clean_input(a.path)
         if not k:
             bad('用法：conf get <键名>（conf keys 可列出全部键）')
             return 2
+        if not path.is_file():
+            bad('配置不存在：%s' % path)
+            return 1
         vals = parse_conf(path)
         if k not in vals:
             bad('%s 里没有键 %s' % (path, k))
@@ -3877,8 +4037,10 @@ def cmd_conf(c, a):
             s = ln.strip()
             if '=' in s and not s.startswith('#'):
                 k, v = s.split('=', 1)
-                if re.search(r'key|pass|token|secret|uuid', k, re.I) and len(v.strip()) > 6:
-                    print('%s=%s…（已脱敏）' % (k, v.strip()[:6]))
+                vs = v.strip()
+                if re.search(r'key|pass|token|secret|uuid', k, re.I) and vs:
+                    masked = (vs[:6] + '…') if len(vs) > 6 else '***'
+                    print('%s=%s（已脱敏）' % (k.strip(), masked))
                     continue
             print(ln)
         return 0

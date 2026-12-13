@@ -368,7 +368,16 @@ def main():
         print('面板没有用户（node_id=%s, type=%s）' % (conf.get('node_id'), conf.get('server_type')))
         return 3
     if idx_arg:
-        idxs = [int(x) - 1 for x in idx_arg.split(',') if 1 <= int(x) <= n]
+        seen_idx = set()
+        idxs = []
+        for raw_x in idx_arg.split(','):
+            xs = raw_x.strip()
+            if not xs:
+                continue
+            iv = int(xs)
+            if 1 <= iv <= n and (iv - 1) not in seen_idx:
+                seen_idx.add(iv - 1)
+                idxs.append(iv - 1)
     elif count is None or count >= n:
         idxs = list(range(n))
     else:

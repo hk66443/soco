@@ -116,11 +116,11 @@ def has_ss_outbound(text):
 
 
 def patch_text(text, pw, server=TW_SERVER, port=TW_PORT, cipher=TW_CIPHER):
-    """把补丁块插在 enable=true 之后；没有 anchor 返回 None。纯函数，便于单测。"""
-    anchor = 'enable=true'
-    if anchor not in text:
+    """把补丁块插在 enable=true（兼容等号两侧空格）之后；没有 anchor 返回 None。纯函数，便于单测。"""
+    m = re.search(r'(?m)^[ \t]*enable[ \t]*=[ \t]*true[ \t]*(?:#[^\n]*)?$', text)
+    if not m:
         return None
-    i = text.index(anchor) + len(anchor)
+    i = m.end()
     rules = ',\n    '.join('"%s"' % r for r in RULES)
     block = (
         '\n\n%s (Netflix/OpenAI -> TW; nfu 重生成后自动补回)\n'
