@@ -34,44 +34,44 @@ so-console install
 
 ```
 ╭─ 安装向导  面板上的四项
-  节点 ID [ ]: 12
+  节点 ID: 12
   协议：
-   1 · Shadowsocks 2022（无证书）
-   2 · VLESS（REALITY 由面板下发 / 或自备证书）
-   3 · VMess（TLS，需要证书）
-   4 · Trojan（TLS，需要证书）
-   5 · AnyTLS（TLS，需要证书）
-   6 · Hysteria（TLS/QUIC，需要证书）
+    1 · Shadowsocks 2022（无证书）
+    2 · VLESS（REALITY 由面板下发 / 或自备证书）
+    3 · VMess（TLS，需要证书）
+    4 · Trojan（TLS，需要证书）
+    5 · AnyTLS（TLS，需要证书）
+    6 · Hysteria（TLS/QUIC，需要证书）
   选择 [1]: 4
-  面板地址 [https://]: https://panel.example.com
-  webapi_key = <REDACTED>
-  面板密钥 webapi_key: 3f9c1a7d2b4e60815c7a9e2d4b6f8031
+  面板地址（支持直接填域名，自动补全 https://）: https://panel.example.com
+  webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）
+  面板密钥 webapi_key [回车=自动]: 3f9c1a7d2b4e60815c7a9e2d4b6f8031
 
 ╭─ 证书（trojan 需要 TLS）
    1 · 由面板下发证书（xboard 节点里配的 cert_config / 上传内容）
    2 · 本机自签（控制台自己生成 cert/key，最快能用）
-   3 · 已有证书文件（给你 cert 与 key 的路径）
+   3 · 已有证书文件或目录（支持只填目录自动识别 cert 与 key）
    4 · ACME HTTP-01（需要域名 + 80 端口，so** 自己申请）
    5 · ACME DNS-01（需要域名 + dns_provider）
   证书方式 [2]: 2
-  证书域名（SNI）: node.example.com
+  证书域名（SNI，如 vowa88.top）: node.example.com
 
   固定：type              · xboard / api=webapi
   固定：间隔              · pull/push 60s
-  固定：日志              · log_level=error（只记错误）
+  固定：日志              · log_level=info（默认可读本地人数；极省磁盘可加 --log-level error）
   固定：so**_key          · 随机生成（本工程不校验授权）
   固定：闸门              · hosts + 本地 sink(38443) + nft dnat
 
 ── 部署 main
   架构                  · amd64
   节点 ID               · 12
-  协议                  · ss
+  协议                  · trojan（TLS）
   ...
   [1/7] 环境预检           ········ PASS
-  [2/7] 目录与二进制        ········ PASS  soco 92M
-  [3/7] 写入配置（固定参数）  ········ PASS  log_level=error
-  [4/7] 授权 sink + hosts + nft  PASS  hosts +4, sink 38443
-  [5/7] systemd 单元       ········ PASS  7 个单元 / daemon-reload
+  [2/7] 目录与二进制        ········ PASS  soco 81.9M
+  [3/7] 写入配置（主控信息 + 证书）  PASS  原版模板结构 41 键, log_level=info
+  [4/7] 授权 sink + hosts + nft  PASS  hosts +4
+  [5/7] systemd 单元       ········ PASS  7 个单元 / daemon-reload / sink 38443 / nft dnat
   [6/7] 启动与状态          ········ PASS  pid=12345 restarts=0 port=49989
   [7/7] 真实握手验证        ········ PASS  TOTAL ok=3/3
 ```
@@ -147,7 +147,7 @@ so-console inst remove jp1                        # 停服 + 删配置（会二�
 | `probe all` | 面板有多少用户跑多少（串行） | `TOTAL ok=N/N` |
 | `probe 120 1,50,89` | 指定下标抽检（第几行用户就写第几） | 全 OK |
 | `gate` | 600 秒闸门自检：hosts / sink / 38443 / nft / 10 分钟 key 错误 | 闸门已被压制 |
-| `doctor` | 全量自检（15 项，逐项 ✔/✘ + 修复提示） | 全部通过 |
+| `doctor` | 全量自检（17 项，逐项 ✔/✘ + 修复提示） | 全部通过 |
 | `verify` | 二进制指纹、`du` 体积、unit 关键行、适配层是否加载 | 适配层已加载 |
 
 `probe` 的口径：从面板取参数 → 每个用户**单独**起一个客户端 → 走 `cdn-cgi/trace` 断言真实出网。
@@ -202,7 +202,7 @@ so-console conf keys    # 只列键名 + 两边键数
   模板键数 / 当前键数   · 41 / 10
   ✘ 缺少 31 个原版键：db_host, db_port, … forbidden_bit_torrent
   ! 重跑 so-console install 会按原版模板补齐（客户已有值保留）
-  ! 固定项被改动（建议改回）：log_level=debug→error
+  ! 固定项被改动（建议改回）：log_level=debug→info
 ```
 
 - 缺键 → 退出码 **1**（适合写进巡检脚本）；`install` 会补齐且保留客户已有取值。
@@ -241,37 +241,37 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
 
 ```
 ╭─────────────────────────────────────────────────────────────
-│ so-console 2.1   amd64          2026-01-01 12:00:00
+│ so-console 2.2   amd64          2026-01-01 12:00:00
 ╰─────────────────────────────────────────────────────────────
-  ── 部署 ─────────────────────────────
-   1 install   部署 / 修复本机节点（向导：只填 ID、协议、面板）
+  ── deploy ────────────────────────────
+   1 install   部署 / 修复本机节点（向导：ID / 协议 / 面板 / 证书）
    2 inst      多机场：部署 / 查看 / 启停 / 删除实例
-  ── 运维 ─────────────────────────────
+  ── 运维 ──────────────────────────────
    3 status    状态总览（服务 / 端口 / 人数 / 闸门 / 分流）
    4 service   启动 / 停止 / 重启
-   5 logs      日志（默认主服务，只记错误）
+   5 logs      日志（默认主服务最后 100 行）
    6 users     本地 vs 面板用户数
-  ── 验证 ─────────────────────────────
+  ── 验证 ──────────────────────────────
    7 probe     真实握手（3 / N / all）
    8 gate      600 秒闸门自检
    9 doctor    全量自检
   10 verify    指纹 / 适配层 / 单元
-  ── 数据 ─────────────────────────────
+  ── 数据 ──────────────────────────────
   11 routes    流媒体分流（只读查看）
   12 backup    备份（二进制 + 配置）
   13 rollback  从备份回滚
   14 paths     真实路径
-   15 conf      配置一致性（对比原版模板）
-  ── 卸载 ─────────────────────────────
-   16 uninstall 卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）
-    0 quit     退出
+  15 conf      配置一致性（对比原版 soga 模板）
+  ── 卸载 ──────────────────────────────
+  16 uninstall 卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）
+    0 quit     退出控制台（支持 0 / q / exit / Ctrl+C）
 
   so> 
 ```
 
-- 选编号进对应功能；需要参数时会提示一行（回车 = 交互/默认）；
-- 也可以直接敲命令：`so> probe 3`、`so> inst log jp1`、`so> logs soco 40`；
-- `Ctrl-C` 干净退出，不会留下半完成状态。
+- 选编号进对应功能；带子参数的选项（`inst` / `service` / `logs` / `probe` / `routes` / `backup` / `rollback` / `conf` / `uninstall`）直接展开编号子菜单（子菜单内 `0/q/b/Ctrl+C` 返回主菜单）；
+- 也可以直接敲编号+参数或命令：`so> 4 restart`、`so> probe 3`、`so> inst log jp1`、`so> logs soco 40`；
+- `0` / `q` / `exit` / `Ctrl-C` 干净退出，不会留下半完成状态。
 
 ---
 

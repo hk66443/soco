@@ -19,6 +19,7 @@ import atexit
 import base64
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -30,9 +31,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+BIN_DIR = Path(os.environ.get('SO_BIN_DIR') or '/usr/local/soco')
 CONF_CANDIDATES = [Path('/etc/soga/soga.conf'), Path('/etc/soco/soco.conf')]
-SBOX = Path('/usr/local/soco/sing-box-probe')
-CFGPATH = Path('/usr/local/soco/watchdog-client.json')
+SBOX = Path(os.environ['SO_SBOX']) if os.environ.get('SO_SBOX') else (BIN_DIR / 'sing-box-probe')
+CFGPATH = BIN_DIR / 'watchdog-client.json'
 SBOX_ERR = Path('/var/tmp/soco-watchdog-sbox.err')
 LOG = Path('/var/log/soco-watchdog.log')
 SERVICE = 'soco.service'
@@ -43,6 +45,7 @@ FAILS_TO_RESTART = int(os.environ.get('FAILS_TO_RESTART', '3'))
 PREEMPT = float(os.environ.get('PREEMPT_SECONDS', '0'))
 MAX_LOG = 5 * 1024 * 1024
 STORM_LIMIT = int(os.environ.get('STORM_LIMIT', '5'))   # 连续重启这么多次就停手
+_INVIS_RX = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2060\ufeff\r]+')
 
 
 def log(rec):
@@ -50,13 +53,15 @@ def log(rec):
     try:
         if LOG.exists() and LOG.stat().st_size > MAX_LOG:
             os.replace(str(LOG), str(LOG) + '.1')
-        with LOG.open('a') as f:
+        with LOG.open('a', encoding='utf-8') as f:
             f.write(json.dumps(rec) + '\n')
     except Exception:
         pass
 
 
 class Marker(BaseHTTPRequestHandler):
+    timeout = 5.0                  # 防止慢连接/半开连接永久占住处理线程
+
     def do_GET(self):
         self.send_response(200)
         self.send_header('Content-Length', '1')
@@ -65,6 +70,11 @@ class Marker(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+class ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 def conf_path():
@@ -76,17 +86,119 @@ def conf_path():
 
 def kv(path):
     d = {}
-    for line in path.read_text(errors='replace').splitlines():
-        line = line.strip()
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = _INVIS_RX.sub('', line).strip()
         if line and not line.startswith('#') and '=' in line:
             k, v = line.split('=', 1)
             d[k.strip()] = v.strip()
     return d
 
 
+def _as_dict(val):
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith('{'):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+    return {}
+
+
+def _to_int(val, default=None):
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (int, float)):
+        return int(val)
+    if isinstance(val, str):
+        m = re.search(r'-?\d+', val.strip())
+        if m:
+            try:
+                return int(m.group(0))
+            except ValueError:
+                pass
+    return default
+
+
+def _ss2022_user_psk(raw_uid, key_len):
+    s = str(raw_uid or '').strip()
+    try:
+        s = str(uuid.UUID(s))
+    except ValueError:
+        pass
+    raw = s.encode('utf-8')
+    if len(raw) < key_len:
+        raw = raw.ljust(key_len, b'\x00')
+    return base64.b64encode(raw[:key_len]).decode()
+
+
+def _parse_hy2_obfs(node):
+    obfs = node.get('obfs')
+    if not obfs:
+        return None
+    if isinstance(obfs, dict):
+        if obfs.get('open') is False:
+            return None
+        otype = str(obfs.get('type') or '').strip()
+        opw = str(obfs.get('password') or '').strip()
+        return {'type': otype, 'password': opw} if otype else None
+    otype = str(obfs).strip()
+    if not otype or otype.lower() in ('none', 'false', '0'):
+        return None
+    opw = str(node.get('obfs-password') or node.get('obfs_password') or '')
+    return {'type': otype, 'password': opw}
+
+
+def _reap(proc, timeout=5):
+    """安全终止并 wait 回收子进程，彻底避免 SIGKILL 后遗留僵尸进程。"""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+        else:
+            proc.wait(timeout=1)
+    except Exception:
+        pass
+
+
+def wait_socks_ready(port, proc, timeout=8.0):
+    """等待 sing-box 的 socks 入口就绪；若期间进程退出返回 False（绝不误判 soco 故障）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.3)
+            if s.connect_ex(('127.0.0.1', port)) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            s.close()
+        time.sleep(0.15)
+    return False
+
+
 def panel(conf, what):
+    for req in ('webapi_url', 'node_id', 'webapi_key'):
+        if not conf.get(req):
+            raise RuntimeError('conf missing %s' % req)
     base = conf['webapi_url'].rstrip('/')
-    stype = (conf.get('server_type') or 'vless').lower()
+    stype = (conf.get('server_type') or 'vless').strip().lower()
     node_type = {'ss': 'shadowsocks', 'v2ray': 'vmess', 'hysteria2': 'hysteria'}.get(stype, stype)
     tok = urllib.parse.quote(conf['webapi_key'], safe='')
     url = '%s/api/v1/server/UniProxy/%s?node_id=%s&node_type=%s&token=%s' % (
@@ -104,124 +216,142 @@ def panel(conf, what):
 
 
 def _transport(node):
-    net = (node.get('network') or '').lower()
-    ns = node.get('networkSettings') or node.get('network_settings') or {}
+    net = str(node.get('network') or '').strip().lower()
+    ns = _as_dict(node.get('networkSettings') or node.get('network_settings'))
     if net == 'ws':
-        t = {'type': 'ws', 'path': ns.get('path') or '/'}
-        hdrs = ns.get('headers') or {}
-        if hdrs.get('Host'):
-            t['headers'] = {'Host': hdrs['Host']}
+        t = {'type': 'ws', 'path': str(ns.get('path') or '/')}
+        hdrs = _as_dict(ns.get('headers'))
+        host = hdrs.get('Host') or hdrs.get('host') or ns.get('host')
+        if host:
+            t['headers'] = {'Host': str(host)}
         return t
     if net == 'grpc':
-        return {'type': 'grpc', 'service_name': ns.get('serviceName') or ns.get('service_name') or ''}
+        return {'type': 'grpc', 'service_name': str(ns.get('serviceName') or ns.get('service_name') or '')}
+    if net == 'httpupgrade':
+        t = {'type': 'httpupgrade', 'path': str(ns.get('path') or '/')}
+        if ns.get('host'):
+            t['host'] = str(ns['host'])
+        return t
     return None
 
 
 def build_cfg(conf, node, user, port):
-    """按 server_type 与面板配置生成 sing-box 配置；不支持或配置不完整时返回 (None, None)（绝不误杀健康节点）。"""
-    stype = (conf.get('server_type') or 'vless').lower()
-    if not isinstance(node, dict) or not node.get('server_port') or not user.get('uuid'):
+    """按 server_type 与面板配置生成 sing-box 配置；不支持或配置不完整/脏数据时返回 (None, None)（绝不误杀健康节点）。"""
+    if not isinstance(conf, dict) or not isinstance(node, dict) or not isinstance(user, dict):
         return None, None
-    sport = int(node['server_port'])
-    tls = node.get('tls_settings') or {}
-    if not isinstance(tls, dict):
-        tls = {}
-    sni = tls.get('server_name') or node.get('server_name') or node.get('host') or conf.get('cert_domain') or ''
+    stype = (conf.get('server_type') or 'vless').strip().lower()
+    sport = _to_int(node.get('server_port'))
+    uid = str(user.get('uuid') or '').strip()
+    if not sport or not (1 <= sport <= 65535) or not uid:
+        return None, None
+    tls = _as_dict(node.get('tls_settings'))
+    sni = str(tls.get('server_name') or node.get('server_name') or node.get('host')
+              or conf.get('cert_domain') or '').strip()
+    tls_flag = _to_int(node.get('tls'), default=None)
 
     if stype == 'ss':
-        cipher = node.get('cipher')
+        cipher = str(node.get('cipher') or '').strip()
         if not cipher:
             return None, None
         if cipher.startswith('2022-'):
-            if not node.get('server_key'):
+            skey = str(node.get('server_key') or '').strip()
+            if not skey:
                 return None, None
             key_len = 16 if '128' in cipher else 32
-            uk = base64.b64encode(str(uuid.UUID(str(user['uuid']))).encode('utf-8')[:key_len]).decode()
-            pw = node['server_key'] + ':' + uk
+            uk = _ss2022_user_psk(uid, key_len)
+            pw = skey + ':' + uk
         else:
-            pw = str(user['uuid'])
+            pw = uid
         out = {'type': 'shadowsocks', 'tag': 'node', 'server': '127.0.0.1',
                'server_port': sport, 'method': cipher, 'password': pw, 'network': 'tcp'}
         key = 'ss|%s|%s|%s' % (cipher, sport, pw)
     elif stype == 'trojan':
+        if tls_flag == 2 and tls.get('public_key'):
+            tls_obj = {'enabled': True, 'server_name': sni or 'www.apple.com',
+                       'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                       'reality': {'enabled': True, 'public_key': str(tls['public_key']),
+                                   'short_id': str(tls.get('short_id') or '')}}
+        else:
+            tls_obj = {'enabled': True, 'insecure': True, 'server_name': sni}
         out = {'type': 'trojan', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': sport, 'password': str(user['uuid']),
-               'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
+               'server_port': sport, 'password': uid, 'tls': tls_obj}
         tr = _transport(node)
         if tr:
             out['transport'] = tr
-        key = 'trojan|%s|%s|%s' % (sport, user['uuid'], sni)
+        key = 'trojan|%s|%s|%s|%s' % (sport, uid, sni, tls.get('public_key') or '')
     elif stype in ('vmess', 'v2ray'):
         out = {'type': 'vmess', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': sport, 'uuid': str(user['uuid']), 'security': 'auto', 'alter_id': 0}
-        if node.get('tls'):
+               'server_port': sport, 'uuid': uid, 'security': 'auto', 'alter_id': 0}
+        if tls_flag:
             out['tls'] = {'enabled': True, 'insecure': True, 'server_name': sni}
         tr = _transport(node)
         if tr:
             out['transport'] = tr
-        key = 'vmess|%s|%s|%s' % (sport, user['uuid'], node.get('network') or '')
+        key = 'vmess|%s|%s|%s|%s' % (sport, uid, node.get('network') or '', tls_flag or 0)
     elif stype == 'anytls':
         out = {'type': 'anytls', 'tag': 'node', 'server': '127.0.0.1',
-               'server_port': sport, 'password': str(user['uuid']),
+               'server_port': sport, 'password': uid,
                'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
-        key = 'anytls|%s|%s|%s' % (sport, user['uuid'], sni)
+        key = 'anytls|%s|%s|%s' % (sport, uid, sni)
     elif stype in ('hysteria', 'hysteria2'):
-        ver = int(node.get('version') or 2)
+        ver = _to_int(node.get('version'), default=2)
+        up = _to_int(node.get('up_mbps'), default=0) or 0
+        down = _to_int(node.get('down_mbps'), default=0) or 0
         if ver == 1:
             out = {'type': 'hysteria', 'tag': 'node', 'server': '127.0.0.1',
-                   'server_port': sport, 'auth_str': str(user['uuid']),
-                   'up_mbps': int(node.get('up_mbps') or 100),
-                   'down_mbps': int(node.get('down_mbps') or 100),
+                   'server_port': sport, 'auth_str': uid,
+                   'up_mbps': up if up > 0 else 100,
+                   'down_mbps': down if down > 0 else 100,
                    'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
             if node.get('obfs'):
                 out['obfs'] = str(node['obfs'])
-            key = 'hy1|%s|%s|%s|%s' % (sport, user['uuid'], sni, node.get('obfs') or '')
+            key = 'hy1|%s|%s|%s|%s' % (sport, uid, sni, node.get('obfs') or '')
         else:
             out = {'type': 'hysteria2', 'tag': 'node', 'server': '127.0.0.1',
-                   'server_port': sport, 'password': str(user['uuid']),
+                   'server_port': sport, 'password': uid,
                    'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
-            if int(node.get('up_mbps') or 0) > 0:
-                out['up_mbps'] = int(node['up_mbps'])
-            if int(node.get('down_mbps') or 0) > 0:
-                out['down_mbps'] = int(node['down_mbps'])
-            if node.get('obfs'):
-                out['obfs'] = {'type': str(node['obfs']),
-                               'password': str(node.get('obfs-password') or node.get('obfs_password') or '')}
-            key = 'hy2|%s|%s|%s|%s' % (sport, user['uuid'], sni, node.get('obfs') or '')
+            if up > 0:
+                out['up_mbps'] = up
+            if down > 0:
+                out['down_mbps'] = down
+            obfs_obj = _parse_hy2_obfs(node)
+            if obfs_obj:
+                out['obfs'] = obfs_obj
+            key = 'hy2|%s|%s|%s|%s' % (sport, uid, sni, json.dumps(obfs_obj or {}, sort_keys=True))
     elif stype == 'vless':
-        if node.get('tls') == 0 and not tls.get('public_key'):
+        if tls_flag == 0 and not tls.get('public_key'):
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
-                   'server_port': sport, 'uuid': user['uuid']}
+                   'server_port': sport, 'uuid': uid}
             if node.get('flow'):
-                out['flow'] = node['flow']
+                out['flow'] = str(node['flow'])
             tr = _transport(node)
             if tr:
                 out['transport'] = tr
-            key = 'vless-plain|%s|%s' % (sport, user['uuid'])
-        elif node.get('tls') == 1 and not tls.get('public_key'):
+            key = 'vless-plain|%s|%s' % (sport, uid)
+        elif tls_flag == 1 and not tls.get('public_key'):
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
-                   'server_port': sport, 'uuid': user['uuid'],
+                   'server_port': sport, 'uuid': uid,
                    'tls': {'enabled': True, 'insecure': True, 'server_name': sni}}
             if node.get('flow'):
-                out['flow'] = node['flow']
+                out['flow'] = str(node['flow'])
             tr = _transport(node)
             if tr:
                 out['transport'] = tr
-            key = 'vless-tls|%s|%s|%s' % (sport, user['uuid'], sni)
+            key = 'vless-tls|%s|%s|%s' % (sport, uid, sni)
         else:
-            if not tls.get('public_key'):
+            pk = str(tls.get('public_key') or '').strip()
+            if not pk:
                 return None, None
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
-                   'server_port': sport, 'uuid': user['uuid'],
-                   'flow': node.get('flow') or 'xtls-rprx-vision',
+                   'server_port': sport, 'uuid': uid,
+                   'flow': str(node.get('flow') or 'xtls-rprx-vision'),
                    'tls': {'enabled': True,
-                           'server_name': tls.get('server_name') or 'www.apple.com',
+                           'server_name': str(tls.get('server_name') or 'www.apple.com'),
                            'utls': {'enabled': True, 'fingerprint': 'chrome'},
                            'reality': {'enabled': True,
-                                       'public_key': tls.get('public_key'),
-                                       'short_id': tls.get('short_id') or ''}}}
-            key = 'vless|%s|%s|%s|%s' % (sport, user['uuid'],
-                                         tls.get('public_key'), tls.get('short_id'))
+                                       'public_key': pk,
+                                       'short_id': str(tls.get('short_id') or '')}}}
+            key = 'vless|%s|%s|%s|%s' % (sport, uid, pk, tls.get('short_id') or '')
     else:
         return None, None
     cfg = {'log': {'level': 'error'},
@@ -272,9 +402,12 @@ def restart(reason, extra=None):
 
 
 def probe_once(port=SOCKS_PORT):
-    c = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
-                        '--connect-timeout', '5', '--max-time', '10', 'http://127.0.0.1:%d/' % MARKER_PORT],
-                       capture_output=True, text=True, timeout=20)
+    try:
+        c = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
+                            '--connect-timeout', '5', '--max-time', '10', 'http://127.0.0.1:%d/' % MARKER_PORT],
+                           capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        c = subprocess.CompletedProcess([], 124, '', 'curl timeout')
     return (c.returncode == 0 and c.stdout.strip() == 'M'), c
 
 
@@ -304,7 +437,7 @@ def pick_socks_port(preferred=SOCKS_PORT, span=50):
 
 def main():
     try:
-        srv = ThreadingHTTPServer(('127.0.0.1', MARKER_PORT), Marker)
+        srv = ReusableHTTPServer(('127.0.0.1', MARKER_PORT), Marker)
     except OSError as e:
         # marker 端口被占：整个探针无法工作。以前直接 traceback → systemd 无限重启。
         log({'event': 'marker_bind_failed', 'port': MARKER_PORT, 'err': str(e)[:160],
@@ -312,25 +445,23 @@ def main():
         print('watchdog: marker 端口 %d 被占用（%s）；不启动，避免把健康服务判成故障'
               % (MARKER_PORT, e), file=sys.stderr, flush=True)
         return 1
-    srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     client = None
     client_key = None
-    # 退出时把 sing-box 一起收掉：以前 systemctl stop/kill 只会杀 watchdog 本体，
-    # sing-box 变孤儿继续占着 socks 端口和 ~80 MB 内存（实测踩过，下次启动只能换端口）。
+    # 退出时把 sing-box 彻底回收并关掉 marker 监听，不留僵尸与孤儿端口
     client_box = [None]
 
-    def _cleanup_client():
-        p = client_box[0]
-        if p is not None and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                p.kill()
+    def _cleanup_all():
+        _reap(client_box[0], timeout=5)
+        client_box[0] = None
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
 
-    atexit.register(_cleanup_client)
+    atexit.register(_cleanup_all)
 
     def _on_term(signum, _frame):
         log({'event': 'watchdog_signal', 'signal': int(signum), 'action': 'exit'})
@@ -388,7 +519,10 @@ def main():
 
             conf = kv(cp)
             node = panel(conf, 'config')
-            users = (panel(conf, 'user') or {}).get('users') or []
+            u_resp = panel(conf, 'user')
+            raw_users = u_resp.get('users') if isinstance(u_resp, dict) else None
+            users = [u for u in raw_users if isinstance(u, dict) and str(u.get('uuid') or '').strip()] \
+                if isinstance(raw_users, list) else []
             if not users:
                 log({'event': 'panel_no_users', 'action': 'skip'})
                 time.sleep(PROBE_EVERY)
@@ -405,14 +539,15 @@ def main():
             logged_unsupported = False
 
             if client is None or client.poll() is not None or client_key != key:
-                if client is not None and client.poll() is None:
-                    client.terminate()
-                    try:
-                        client.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        client.kill()
-                CFGPATH.write_text(json.dumps(cfg), encoding='utf-8')
-                CFGPATH.chmod(0o600)
+                if client is not None:
+                    _reap(client, timeout=5)
+                    client = None
+                    client_box[0] = None
+                CFGPATH.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cfg = CFGPATH.with_name('.' + CFGPATH.name + '.tmp')
+                tmp_cfg.write_text(json.dumps(cfg), encoding='utf-8')
+                tmp_cfg.chmod(0o600)
+                os.replace(str(tmp_cfg), str(CFGPATH))
                 try:
                     ef = SBOX_ERR.open('wb')
                 except OSError:
@@ -427,9 +562,24 @@ def main():
                         ef.close()
                 client_box[0] = client
                 client_key = key
-                time.sleep(3)
+                if not wait_socks_ready(socks, client, timeout=8.0):
+                    err_tail = ''
+                    try:
+                        lines = SBOX_ERR.read_text(encoding='utf-8', errors='replace').strip().splitlines()
+                        err_tail = lines[-1][:160] if lines else ''
+                    except OSError:
+                        pass
+                    rc_val = client.poll()
+                    log({'event': 'sbox_not_ready', 'rc': rc_val, 'err': err_tail,
+                         'type': conf.get('server_type'), 'action': 'skip'})
+                    _reap(client, timeout=3)
+                    client = None
+                    client_box[0] = None
+                    client_key = None
+                    time.sleep(PROBE_EVERY)
+                    continue
 
-            # 探针客户端自身启动失败时绝不能把健康 soco 判成故障去重启
+            # 探针客户端若中途异常退出，只清理重拉、绝不把健康 soco 判成故障去重启
             if client.poll() is not None:
                 err_tail = ''
                 try:
@@ -439,6 +589,9 @@ def main():
                     pass
                 log({'event': 'sbox_exited', 'rc': client.returncode, 'err': err_tail,
                      'type': conf.get('server_type'), 'action': 'skip'})
+                _reap(client, timeout=2)
+                client = None
+                client_box[0] = None
                 client_key = None
                 time.sleep(PROBE_EVERY)
                 continue

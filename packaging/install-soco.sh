@@ -32,12 +32,20 @@ done
 
 [[ $EUID -eq 0 ]] || { err "必须用 root 运行"; exit 1; }
 
-DST_DIR=/usr/local/soco
-BIN=$DST_DIR/soco
-LIB=$DST_DIR/libsoco.so
-CONF_DIR=/etc/soga
-UNIT_DIR=/etc/systemd/system
+DST_DIR="${SO_BIN_DIR:-/usr/local/soco}"
+BIN="$DST_DIR/soco"
+LIB="$DST_DIR/libsoco.so"
+CONF_DIR="${SOCO_CONF_DIR:-/etc/soga}"
+UNIT_DIR="/etc/systemd/system"
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+
+atomic_put() { # atomic_put <mode> <src> <dst>（防覆盖运行中二进制报 ETXTBSY）
+    local mode="$1" src="$2" dst="$3"
+    local tmp_dst="$(dirname "$dst")/.$(basename "$dst").new.$$"
+    cp -f "$src" "$tmp_dst" || { rm -f "$tmp_dst"; return 1; }
+    chmod "$mode" "$tmp_dst" || { rm -f "$tmp_dst"; return 1; }
+    mv -f "$tmp_dst" "$dst" || { rm -f "$tmp_dst"; return 1; }
+}
 
 # 下载的临时文件统一由 trap 收：以前失败分支 exit 时会把 80 MB 的新二进制留在 /tmp
 TMP_FILES=()
@@ -70,10 +78,10 @@ if [[ -n "$BIN_SRC" ]]; then
     chmod +x "$tmp"
     "$tmp" -v >/dev/null 2>&1 || { err "新 soco 无法执行（-v 失败），可能是架构不匹配"; exit 1; }
     if [[ -x "$BIN" ]]; then cp -a "$BIN" "$BIN.bak.$(date +%Y%m%d%H%M%S)"; fi
-    install -m755 "$tmp" "$BIN"; rm -f "$tmp"
-    ok "已安装 $("$BIN" -v): $BIN"
+    atomic_put 755 "$tmp" "$BIN"; rm -f "$tmp"
+    ok "已安装 $("$BIN" -v 2>/dev/null | awk 'NR==1' || true): $BIN"
 elif [[ -x "$BIN" ]]; then
-    ok "已存在 $BIN（$("$BIN" -v 2>/dev/null | head -n1)），跳过二进制安装"
+    ok "已存在 $BIN（$("$BIN" -v 2>/dev/null | awk 'NR==1' || true)），跳过二进制安装"
 else
     err "缺少 $BIN，请用 --bin <文件|URL> 指定"; exit 1
 fi
@@ -83,7 +91,7 @@ if [[ -n "$LIB_SRC" ]]; then
     tmp=$(mktemp); TMP_FILES+=("$tmp")
     fetch "$LIB_SRC" "$tmp" || { err "获取 libsoco.so 失败: $LIB_SRC"; exit 1; }
     if [[ -f "$LIB" ]]; then cp -a "$LIB" "$LIB.bak.$(date +%Y%m%d%H%M%S)"; fi
-    install -m700 "$tmp" "$LIB"; rm -f "$tmp"
+    atomic_put 600 "$tmp" "$LIB"; rm -f "$tmp"
     ok "已安装适配层: $LIB"
 elif [[ -f "$LIB" ]]; then
     ok "已存在适配层: $LIB"

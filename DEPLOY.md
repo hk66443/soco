@@ -141,39 +141,45 @@ TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`，以及要自带证书�
 ## 5. 安装（向导问四项：节点 ID / 协议 / 面板地址 / 节点密钥）
 
 ```bash
-/root/so/console/so-console install          # 向导：节点 ID → 协议 → 面板地址 → 节点密钥
+so-console install          # 向导：节点 ID → 协议 → 面板地址 → 面板密钥（TLS 再选证书）
 ```
 
 ```
-  节点 ID [ ]: 12
-  协议  1) Shadowsocks 2022   2) VLESS + REALITY
+  节点 ID: 12
+  协议：
+    1 · Shadowsocks 2022（无证书）
+    2 · VLESS（REALITY 由面板下发 / 或自备证书）
+    3 · VMess（TLS，需要证书）
+    4 · Trojan（TLS，需要证书）
+    5 · AnyTLS（TLS，需要证书）
+    6 · Hysteria（TLS/QUIC，需要证书）
   选择 [1]: 1
-  面板地址 [https://]: https://panel.example.com
-  节点密钥 = 面板节点详情里的 webapi_key（与 so**_key 同一串）
-  节点密钥（回车 = 本机随机生成） [ ]: <粘贴面板里那串>
+  面板地址（支持直接填域名，自动补全 https://）: https://panel.example.com
+  webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）
+  面板密钥 webapi_key [回车=自动]: <粘贴面板里那串>
 ```
 
-**客户填四项**（节点 ID / 协议 / 面板地址 / 节点密钥），其余由控制台固定并自动完成：
+**客户填四项**（节点 ID / 协议 / 面板地址 / 面板密钥），其余由控制台固定并自动完成：
 
 | 固定项 | 值 |
 |---|---|
 | `type` / `api` | `xboard` / `webapi` |
 | `check_interval` / `submit_interval` | `60` / `60` |
 | **日志** | `log_level=info`（默认）—— `status`/`users` 默认可直接看本地人数；极省磁盘可用 `--log-level error` |
-| 节点密钥 | **客户填**：面板节点详情里的 `webapi_key`（与 `so**_key` 同一串）；留空则本机随机生成（装完回填面板） |
+| 节点密钥 | **客户填**：面板节点详情里的 `webapi_key`（必须与面板一致）；留空则本机随机生成（装完回填面板） |
 | 闸门 | hosts 4 条 + 本地 sink(`38443`) + nft `127.0.0.1:443→38443` |
-| 单元 | `soco.service` / `soco@.service` / sink / nft / watchdog 共 5 个 |
+| 单元 | `soco.service` / `soco@.service` / sink / nft / watchdog / routes-guard（`.service` + `.path`）共 7 个 |
 
 `install` 的 7 步（幂等，重复执行 = 修复）：
 
 ```
 [1/7] 环境预检        root、systemctl、ss、nft、curl、openssl、二进制（缺包/缺依赖库自动补齐）
 [2/7] 目录与二进制     /usr/local/soco + licence/ + 权限 0755/0600，拷探针与 watchdog，建 /usr/local/bin/so-console
-[3/7] 写入配置         默认 log_level=info，密钥与证书写入（file 模式支持填目录自动识别）
-[4/7] 授权 sink        自签证书 + hosts 4 条 + sink 38443
-[5/7] systemd 单元     5 个 + daemon-reload + enable
-[6/7] 启动与状态       active / pid / restarts / 业务端口
-[7/7] 真实握手验证     3 个用户真实转发（可 --no-probe 跳过）
+[3/7] 写入配置         默认 log_level=info，密钥与证书写入（file 模式支持填目录自动识别并校验公私钥匹配）
+[4/7] 授权 sink        自签证书 + hosts 4 条（幂等去重）
+[5/7] systemd 单元     7 个 + daemon-reload + enable + sink 38443 + nft dnat 实测
+[6/7] 启动与状态       active / pid / restarts / 业务端口（支持 TCP 与 UDP/Hysteria）
+[7/7] 真实握手验证     缺 sing-box-probe 时自动补装，3 个用户真实转发（可 --no-probe 跳过）
 ```
 
 非交互写法（脚本 / 批量，全部可用）：
@@ -207,15 +213,15 @@ so-console install --node-id 12 --type ss --url https://panel.example.com --name
 ## 6. 验证（三关，缺一不可）
 
 ```bash
-/root/so/console/so-console status      # 服务 active / 端口 LISTEN / 人数 = 面板条数
-/root/so/console/so-console probe 3     # 3 个用户真实握手（期望 3/3）
-/root/so/console/so-console doctor      # 逐项 PASS/FAIL
+so-console status      # 服务 active / 端口 LISTEN / 人数 = 面板条数
+so-console probe 3     # 3 个用户真实握手（期望 3/3）
+so-console doctor      # 逐项 PASS/FAIL（17 项）
 ```
 
 **全量**（面板有多少用户就跑多少，串行）：
 
 ```bash
-/root/so/console/so-console probe all          # 面板有多少用户就跑多少（串行，按机型 10–30 min）
+so-console probe all          # 面板有多少用户就跑多少（串行，按机型 10–30 min）
 journalctl -u soco --since '-30min' -o cat | grep -c 'tcp relay'      # 服务端确实在转发
 journalctl -u soco --since '-30min' -o cat | grep -c 'auth failed'    # 期望 0
 ```
@@ -287,18 +293,14 @@ journalctl -u soco --since '-30min' -o cat | grep -c 'auth failed'    # 期望 0
 
 ```bash
 # 备份（/usr/local/soco + 配置目录）
-/root/so/console/so-console backup         # -> /root/so-backup-<时间>.tar.gz
+so-console backup         # -> /root/so-backup-<时间>.tar.gz
 
-# 回滚到某个备份（会先停服务，恢复后自动起）
-/root/so/console/so-console rollback
-/root/so/console/so-console rollback /root/so-backup-20260101-120000.tar.gz
+# 回滚到某个备份（自动停 watchdog/主服/多实例，恢复后按原状态拉起）
+so-console rollback
+so-console rollback /root/so-backup-20260101-120000.tar.gz
 
-# 彻底卸载改造（回到"能用但受限制"的官方行为）
-systemctl disable --now soco soco-watchdog soco-licence-sink soco-sink-redirect
-sed -i '/vaxilu\|singledance\|cilema/d' /etc/hosts
-nft delete chain ip nat redir 2>/dev/null || true
-rm -f /etc/systemd/system/soco*.service /etc/systemd/system/soco@.service
-systemctl daemon-reload
+# 一键卸载（默认保留 /etc/soga 配置；加 --purge 连配置一并清理）
+so-console uninstall [--purge] [--yes]
 ```
 
 **换机**：新机器重复 §3 → §6；旧的 `/usr/local/soco` 打包带走即可（含二进制与 sink 证书），

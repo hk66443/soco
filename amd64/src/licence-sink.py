@@ -19,24 +19,47 @@ sink 只负责被 nft 从 127.0.0.1:443 dnat 过来，自己监听 38443 即可�
 import argparse
 import errno
 import os
+import signal
 import socket
 import ssl
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_CONN = 64                 # 同时处理的连接上限（超了就丢，sink 本来只是「快速失败」）
 HANDSHAKE_TIMEOUT = 3.0
+TRANSIENT_ERRNOS = {
+    errno.EINTR, errno.EAGAIN, getattr(errno, 'EWOULDBLOCK', errno.EAGAIN),
+    errno.ECONNABORTED, errno.ECONNRESET, errno.ENETDOWN, errno.EPROTO,
+}
+RESOURCE_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
 
 
 def parse_listen(s):
-    """'host:port' → (host, port)。只给端口 ('38443') 时按 127.0.0.1 处理，非法值退回默认。"""
-    host, _, port = (s or '').rpartition(':')
+    """'host:port' 或 '[::1]:port' → (host, port)。只给端口 ('38443') 时按 127.0.0.1 处理，非法值退回默认。"""
+    raw = (s or '').strip()
+    if raw.startswith('['):
+        h, _, rest = raw[1:].partition(']')
+        _, _, port_s = rest.partition(':')
+        host = h.strip() or '::1'
+    else:
+        host, _, port_s = raw.rpartition(':')
+        host = host.strip() or '127.0.0.1'
     try:
-        port = int(port or 38443)
+        port = int(port_s or 38443)
+        if not (1 <= port <= 65535):
+            port = 38443
     except ValueError:
         port = 38443
-    return (host or '127.0.0.1'), port
+    return host, port
+
+
+def load_ssl_context(cert_path, key_path):
+    """加载 TLS 服务端上下文（可复用于启动加载与 SIGHUP 热重载）。"""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
 
 
 def handle(conn, ctx, sem):
@@ -71,9 +94,8 @@ def main():
     a = ap.parse_args()
     host, port = parse_listen(a.listen)
 
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
-        ctx.load_cert_chain(a.cert, a.key)
+        ctx_box = [load_ssl_context(a.cert, a.key)]
     except (OSError, ssl.SSLError) as e:
         print('licence sink: 证书加载失败 —— cert=%s key=%s（%s）' % (a.cert, a.key, e),
               file=sys.stderr, flush=True)
@@ -83,11 +105,13 @@ def main():
               file=sys.stderr, flush=True)
         return 2
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    af = socket.AF_INET6 if ':' in host else socket.AF_INET
+    srv = socket.socket(af, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         srv.bind((host, port))
     except OSError as e:
+        srv.close()
         print('licence sink: 绑定 %s:%d 失败（端口被别的进程占了？）：%s（errno=%s）'
               % (host, port, e, e.errno), file=sys.stderr, flush=True)
         print('  看谁占了端口：ss -lntp | grep %d' % port, file=sys.stderr, flush=True)
@@ -95,31 +119,71 @@ def main():
     srv.listen(64)
     print('licence sink listening on %s:%d' % (host, port), flush=True)
 
+    stop_evt = threading.Event()
+
+    def _on_stop(_signum, _frame):
+        stop_evt.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+    def _on_reload(_signum, _frame):
+        try:
+            ctx_box[0] = load_ssl_context(a.cert, a.key)
+            print('licence sink: reloaded TLS cert/key', flush=True)
+        except (OSError, ssl.SSLError) as e:
+            print('licence sink: reload ignored (%s)' % e, file=sys.stderr, flush=True)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_stop)
+        except (ValueError, OSError):
+            pass
+    if hasattr(signal, 'SIGHUP'):
+        try:
+            signal.signal(signal.SIGHUP, _on_reload)
+        except (ValueError, OSError):
+            pass
+
     sem = threading.BoundedSemaphore(MAX_CONN)
-    while True:
-        try:
-            conn, _ = srv.accept()
-        except OSError as e:
-            if e.errno == errno.EINTR:
+    try:
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError as e:
+                if stop_evt.is_set():
+                    break
+                if e.errno in TRANSIENT_ERRNOS:
+                    continue
+                if e.errno in RESOURCE_ERRNOS:
+                    # 高并发瞬间撞 fd/内存上限：短暂退避，绝不崩掉主监听进程
+                    time.sleep(0.05)
+                    continue
+                print('licence sink: accept 失败：%s（errno=%s）' % (e, e.errno),
+                      file=sys.stderr, flush=True)
+                return 4
+            if not sem.acquire(blocking=False):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 continue
-            print('licence sink: accept 失败：%s（errno=%s）' % (e, e.errno),
-                  file=sys.stderr, flush=True)
-            return 4
-        if not sem.acquire(blocking=False):
             try:
-                conn.close()
-            except Exception:
-                pass
-            continue
+                threading.Thread(target=handle, args=(conn, ctx_box[0], sem), daemon=True).start()
+            except RuntimeError:
+                # 线程起不来（极少数：达到线程/内存上限）：别把槽位和连接一起漏掉
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                sem.release()
+    finally:
         try:
-            threading.Thread(target=handle, args=(conn, ctx, sem), daemon=True).start()
-        except RuntimeError:
-            # 线程起不来（极少数：达到线程/内存上限）：别把槽位和连接一起漏掉
-            try:
-                conn.close()
-            except Exception:
-                pass
-            sem.release()
+            srv.close()
+        except OSError:
+            pass
+    return 0
 
 
 if __name__ == '__main__':

@@ -1,7 +1,8 @@
 [Unit]
 Description=soco instance %i (soga 2.18.1 backend + soco adapter)
-After=network-online.target soco-licence-sink.service
-Wants=network-online.target soco-licence-sink.service
+After=network-online.target soco-licence-sink.service soco-sink-redirect.service
+Wants=network-online.target soco-licence-sink.service soco-sink-redirect.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -43,6 +43,19 @@ die() { printf '!! %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || die "请用 root 执行（安装要写 /usr/local/soco 与 systemd 单元）"
 
+# 跨脚本写锁（与 so-console / soco-multi.sh 共用 /var/lock/soco-ops.lock），防止并发安装互相踩踏；
+# 在 exec so-console 之前显式释放 fd 9，避免控制台内部再次加锁冲突。
+LOCK_FD_OPEN=0
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="/var/lock/soco-ops.lock"
+    [ -d /var/lock ] || LOCK_FILE="/tmp/.so-console.deploy.lock"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        die "另一个 soco 安装/运维任务正在执行（${LOCK_FILE}），请等待完成后再试"
+    fi
+    LOCK_FD_OPEN=1
+fi
+
 # 临时目录统一由 trap 收：以前每个失败分支都要自己 rm -rf，漏一个就在 /var/tmp 里留一个解包目录
 TMP_PATHS=()
 cleanup_tmp() {
@@ -450,8 +463,12 @@ esac
 
 need_bin=0
 [ "${SO_FORCE_BIN:-0}" = "1" ] && need_bin=1
-[ -x "${BIN_DIR}/soco" ] || need_bin=1
-[ -f "${BIN_DIR}/libsoco.so" ] || need_bin=1
+# 清理上次异常中断（SIGKILL）可能遗留的原子替换临时文件
+rm -f "${BIN_DIR}"/.*.new.* 2>/dev/null || true
+if [ ! -s "${BIN_DIR}/soco" ] || [ ! -x "${BIN_DIR}/soco" ] || ! "${BIN_DIR}/soco" -v >/dev/null 2>&1; then
+    need_bin=1
+fi
+[ -s "${BIN_DIR}/libsoco.so" ] || need_bin=1
 
 if [ "${SO_SKIP_BIN:-0}" = "1" ]; then
     say "== 跳过二进制下载（SO_SKIP_BIN=1），请自行放到 ${BIN_DIR}/"
@@ -566,7 +583,7 @@ if [ -d "${BIN_DIR}" ]; then
         if [ -f "$dst" ]; then
             cp -a "$dst" "$dst.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
         fi
-        if install -m 755 "$src" "$dst"; then
+        if atomic_install_file 755 "$src" "$dst"; then
             say "   同步 $(basename "$dst")"
             synced=$((synced+1))
             [ "$(basename "$dst")" = "soco-watchdog.py" ] && watchdog_synced=1
@@ -590,8 +607,16 @@ if [ -d "${BIN_DIR}" ]; then
     fi
 fi
 
-# 传入检测到的镜像前缀，so-console 内自动补装 sing-box-probe 时可复用
+# 显式传递路径与镜像契约给 so-console，消除自定义 SO_DEST / SO_BIN_DIR 时的路径漂移
+export SO_DEST="$DEST"
+export SO_BIN_DIR="$BIN_DIR"
 [ -n "$GH_PROXY" ] && export SO_GH_PROXY="$GH_PROXY"
+
+# 释放引导阶段的锁，交由 so-console 在部署/卸载等写操作时自行加锁
+if [ "$LOCK_FD_OPEN" = "1" ]; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+fi
 
 say "== 进入控制台（菜单里选 1 install 开始安装，0/q/exit 退出）"
 # 清掉下载/同步期间误按进终端缓冲的字符，防止进入菜单后首条输入拼串（如 1 + 1 误触发 11 routes）

@@ -16,17 +16,29 @@ set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; PLAIN='\033[0m'
-SOCo_BIN="${SOCO_BIN:-/usr/local/soco/soco}"
-SOCo_LIB="${SOCO_LIB:-/usr/local/soco/libsoco.so}"
+BIN_DIR="${SO_BIN_DIR:-/usr/local/soco}"
+SOCo_BIN="${SOCO_BIN:-$BIN_DIR/soco}"
+SOCo_LIB="${SOCO_LIB:-$BIN_DIR/libsoco.so}"
 CONF_DIR="${SOCO_CONF_DIR:-/etc/soga}"
 INST_DIR="$CONF_DIR/instances"
 UNIT_DIR="/etc/systemd/system"
 MAIN_CONF="$CONF_DIR/soga.conf"
 TEMPLATE_UNIT="$UNIT_DIR/soco@.service"
 UPDATE_TMP=""
+LOCK_FILE="/var/lock/soco-ops.lock"
+[ -d /var/lock ] || LOCK_FILE="/tmp/.so-console.deploy.lock"
 
 cleanup_update_tmp() { [[ -n "${UPDATE_TMP:-}" ]] && rm -rf "$UPDATE_TMP"; }
 trap cleanup_update_tmp EXIT
+
+acquire_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        err "另一个 soco 操作正在执行（$LOCK_FILE），请稍后再试"
+        exit 2
+    fi
+}
 
 msg()  { echo -e "$*"; }
 ok()   { echo -e "${GREEN}$*${PLAIN}"; }
@@ -48,16 +60,23 @@ ensure_layout() {
     fi
 }
 
-set_kv() { # set_kv <file> <key> <value>
+set_kv() { # set_kv <file> <key> <value>（原子写回，保留 0600，安全处理 & / | / \）
     local f="$1" k="$2" v="$3"
-    local esc
-    # 替换串要转义：值里出现 & (整段匹配) 或 | (sed 分隔符) 会写坏配置
+    # 清洗 key/value 首尾空白，防止写入非法配置行
+    k=$(printf '%s' "$k" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    v=$(printf '%s' "$v" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { warn "忽略非法键名: $k"; return 1; }
+    local esc tmpf
     esc=$(printf '%s\n' "$v" | sed -e 's/[\\&|]/\\&/g')
+    tmpf=$(mktemp "$(dirname "$f")/.soco-kv.XXXXXX") || return 1
     if grep -Eq "^[[:space:]]*${k}[[:space:]]*=" "$f"; then
-        sed -i -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k}=${esc}|" "$f"
+        sed -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k}=${esc}|" "$f" > "$tmpf"
     else
-        printf '%s=%s\n' "$k" "$v" >> "$f"
+        cat "$f" > "$tmpf"
+        printf '%s=%s\n' "$k" "$v" >> "$tmpf"
     fi
+    chmod --reference="$f" "$tmpf" 2>/dev/null || chmod 600 "$tmpf"
+    mv -f "$tmpf" "$f"
 }
 
 get_kv() { # get_kv <file> <key>
@@ -96,11 +115,12 @@ cmd_status() {
 }
 
 cmd_new() {
+    acquire_lock
     ensure_layout
     local name="${1:-}"; shift || true
     [[ -n "$name" ]] || { err "用法: soco new <name> [k=v ...]"; exit 1; }
-    [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { err "实例名只能用字母数字 _ -"; exit 1; }
-    [[ "$name" != "soga" && "$name" != "soco" ]] || { err "实例名不能是保留名 soga / soco"; exit 2; }
+    [[ "$name" =~ ^[a-z0-9_]{2,16}$ ]] || { err "实例名只能用小写字母/数字/_，长度 2-16 位：$name"; exit 2; }
+    [[ "$name" != "soga" && "$name" != "soco" && "$name" != "so" && "$name" != "main" ]] || { err "实例名不能是保留名 soga / soco / so / main"; exit 2; }
     local f; f=$(conf_of "$name")
     if [[ -f "$f" ]]; then err "实例 $name 已存在：$f"; exit 1; fi
     cp -a "$MAIN_CONF" "$f"
@@ -110,6 +130,7 @@ cmd_new() {
     done
     chmod 600 "$f"
     systemctl daemon-reload
+    systemctl start soco-licence-sink soco-sink-redirect >/dev/null 2>&1 || true
     systemctl enable --now "soco@$name" >/dev/null 2>&1
     sleep 2
     local st; st=$(systemctl is-active "soco@$name" 2>/dev/null || true)
@@ -120,36 +141,40 @@ cmd_new() {
     else
         warn "实例 $name 已创建但未进入 active（$st），看：soco log $name"
     fi
-    warn "面板下发的服务端口必须与已有实例/进程不冲突（ss -lntp 自查）"
+    warn "面板下发的服务端口必须与已有实例/进程不冲突（ss -lntup 自查）"
 }
 
 cmd_remove() {
+    acquire_lock
     ensure_layout
     [[ $# -gt 0 ]] || { err "用法: soco remove <name> [name...]"; exit 1; }
     for name in "$@"; do
-        if [[ "$name" == "soga" || "$name" == "soco" ]]; then
+        if [[ "$name" == "soga" || "$name" == "soco" || "$name" == "so" || "$name" == "main" ]]; then
             err "不能用 remove 删除保留名/主配置: $name"; exit 2
         fi
         local f; f=$(conf_of "$name")
         [[ -f "$f" ]] || { warn "实例不存在: $name"; continue; }
         systemctl disable --now "soco@$name" >/dev/null 2>&1
         rm -f "$f"
+        rm -rf "$BIN_DIR/cert/$name" 2>/dev/null || true
         warn "配置已删：$f（私有目录 $INST_DIR/$name 保留，手动确认后再删）"
     done
     systemctl daemon-reload
 }
 
 cmd_rename() {
+    acquire_lock
     ensure_layout
     local old="${1:-}" new="${2:-}"
     [[ -n "$old" && -n "$new" ]] || { err "用法: soco rename <old> <new>"; exit 1; }
-    [[ "$old" != "soga" && "$old" != "soco" && "$new" != "soga" && "$new" != "soco" ]] || { err "实例名不能是保留名 soga / soco"; exit 2; }
-    [[ "$new" =~ ^[A-Za-z0-9_-]+$ ]] || { err "新实例名只能用字母数字 _ -"; exit 1; }
+    [[ "$old" != "soga" && "$old" != "soco" && "$old" != "so" && "$old" != "main" && "$new" != "soga" && "$new" != "soco" && "$new" != "so" && "$new" != "main" ]] || { err "实例名不能是保留名 soga / soco / so / main"; exit 2; }
+    [[ "$new" =~ ^[a-z0-9_]{2,16}$ ]] || { err "新实例名只能用小写字母/数字/_，长度 2-16 位：$new"; exit 2; }
     [[ -f "$(conf_of "$old")" ]] || { err "实例不存在: $old"; exit 1; }
     [[ -f "$(conf_of "$new")" ]] && { err "目标实例已存在: $new"; exit 1; }
     systemctl disable --now "soco@$old" >/dev/null 2>&1
     mv "$(conf_of "$old")" "$(conf_of "$new")"
     [[ -d "$INST_DIR/$old" ]] && mv "$INST_DIR/$old" "$INST_DIR/$new"
+    [[ -d "$BIN_DIR/cert/$old" ]] && mv "$BIN_DIR/cert/$old" "$BIN_DIR/cert/$new"
     set_kv "$(conf_of "$new")" log_file_dir "$INST_DIR/$new/"
     set_kv "$(conf_of "$new")" ip_user_cache_save_dir "$INST_DIR/$new/"
     set_kv "$(conf_of "$new")" access_log_dir "$INST_DIR/$new/access_log"
@@ -160,6 +185,9 @@ cmd_rename() {
 cmd_ctl() { # start|stop|restart|enable|disable
     local act="$1" name="${2:-}"
     ensure_layout
+    if [[ "$act" == "start" || "$act" == "restart" ]]; then
+        systemctl start soco-licence-sink soco-sink-redirect >/dev/null 2>&1 || true
+    fi
     if [[ -z "$name" ]]; then
         systemctl "$act" soco >/dev/null 2>&1 || true
         for n in $(names); do systemctl "$act" "soco@$n" >/dev/null 2>&1 || true; done
@@ -199,9 +227,10 @@ cmd_config() {
     local f; f=$(conf_of "$name")
     [[ -f "$f" ]] || { err "实例不存在: $name"; exit 1; }
     if [[ $# -eq 0 ]]; then cat "$f"; return; fi
+    acquire_lock
     for kv in "$@"; do
         case "$kv" in
-            *=*) set_kv "$f" "${kv%%=*}" "${kv#*=}"; ok "已写入 $kv" ;;
+            *=*) set_kv "$f" "${kv%%=*}" "${kv#*=}" && ok "已写入 $kv" ;;
             *) warn "忽略: $kv" ;;
         esac
     done
@@ -209,6 +238,7 @@ cmd_config() {
 }
 
 cmd_update() {
+    acquire_lock
     ensure_layout
     local src="${1:-}"
     [[ -n "$src" ]] || { err "用法: soco update <本地文件|http(s)://...> [libsoco路径]"; exit 1; }
@@ -235,16 +265,33 @@ cmd_update() {
 }
 
 cmd_uninstall() {
-    warn "这会停止并禁用所有 soco 实例 + watchdog + 授权 sink，删除 /usr/local/soco 与 systemd 单元，"
-    warn "并清掉 /etc/hosts 里本项目的 4 条授权域名与 nft 里本项目的链；/etc/soga 配置保留。"
-    read -r -p "确认卸载？输入 yes: " a
-    [[ "$a" == "yes" ]] || { warn "已取消"; return; }
+    local purge=0 yes=0 a
+    for a in "$@"; do
+        case "$a" in
+            --purge) purge=1 ;;
+            --yes|-y) yes=1 ;;
+            *) err "用法: soco uninstall [--purge] [--yes]"; exit 2 ;;
+        esac
+    done
+    warn "这会停止并禁用所有 soco 实例 + watchdog + 授权 sink，删除 $BIN_DIR 与 systemd 单元，"
+    if [[ "$purge" -eq 1 ]]; then
+        warn "并清掉 /etc/hosts 本项目授权域名、nft 专用链，以及 /etc/soga、/etc/soco、/etc/so 配置（--purge）。"
+    else
+        warn "并清掉 /etc/hosts 里本项目的 4 条授权域名与 nft 里本项目的链；/etc/soga 配置保留。"
+    fi
+    if [[ "$yes" -ne 1 ]]; then
+        read -r -p "确认卸载？输入 yes: " a
+        [[ "$a" == "yes" ]] || { warn "已取消"; return; }
+    fi
+    acquire_lock
 
     # 先掐 watchdog：否则它会在 soco 停掉之后把 soco 拉回来
-    systemctl disable --now soco-watchdog 2>/dev/null || true
-    systemctl disable --now soco-routes-guard.path 2>/dev/null || true
+    systemctl disable --now soco-watchdog soco-routes-guard.path soco-routes-guard.service 2>/dev/null || true
     systemctl disable --now soco 2>/dev/null || true
     for n in $(names); do systemctl disable --now "soco@$n" 2>/dev/null || true; done
+    for u in $(systemctl list-units --type=service --all --no-legend --no-pager 'soco@*.service' 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$u" 2>/dev/null || true
+    done
     systemctl disable --now soco-licence-sink soco-sink-redirect 2>/dev/null || true
 
     rm -f "$UNIT_DIR/soco.service" "$UNIT_DIR/soco@.service" "$UNIT_DIR/soco-watchdog.service" \
@@ -252,17 +299,18 @@ cmd_uninstall() {
           "$UNIT_DIR/soco-routes-guard.service" "$UNIT_DIR/soco-routes-guard.path" \
           /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soco /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
     rm -f "$UNIT_DIR"/*.target.wants/soco*.service "$UNIT_DIR"/*.target.wants/soco-routes-guard.path
-    rm -rf /usr/local/soco
+    rm -rf "$BIN_DIR" /var/log/soco-watchdog.log /var/log/soco-watchdog.log.1 /var/log/soco-routes-guard.log /var/tmp/soco-watchdog-sbox.err /var/lock/soco-routes-guard.lock
+    rm -rf /tmp/probe-multi-* /var/tmp/probe-multi-* /var/tmp/so-bin.* /var/tmp/so-clone.* /var/tmp/so-src.* /var/tmp/so-sb.* /var/tmp/so-resolv.* 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     systemctl reset-failed 2>/dev/null || true
 
-    # hosts：只删本项目的授权域名（原子写回，中途被杀也不会留空文件）
+    # hosts：只剥离本项目的授权域名（若与 localhost 混写同行，保留 localhost；原子写回）
     local lh="sksjd.vaxilu.com agdfgkdfg.singledance.xyz boiudihsdfk.singledance.xyz sxp7hu5t.cilema.xyz"
-    if grep -qE "([[:space:]]|^)($(printf '%s' "$lh" | tr ' ' '|'))([[:space:]]|$)" /etc/hosts 2>/dev/null; then
-        local ht; ht=$(mktemp /etc/.hosts.XXXXXX) || ht=""
+    if grep -qiE "([[:space:]]|^)($(printf '%s' "$lh" | tr ' ' '|'))([[:space:]]|$)" /etc/hosts 2>/dev/null; then
+        local ht; ht=$(mktemp /etc/.hosts.XXXXXX 2>/dev/null || mktemp) || ht=""
         if [[ -n "$ht" ]]; then
             if awk -v list="$lh" '
-                BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) ours[a[i]] = 1 }
+                BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) ours[tolower(a[i])] = 1 }
                 /^[[:space:]]*#/ { print; next }
                 {
                     orig = $0
@@ -270,13 +318,21 @@ cmd_uninstall() {
                     sub(/#.*/, "", body)
                     m = split(body, f, /[[:space:]]+/)
                     if (m >= 2) {
-                        for (i = 2; i <= m; i++) if (f[i] in ours) next
+                        hit = 0; kept = ""
+                        for (i = 2; i <= m; i++) {
+                            if (tolower(f[i]) in ours) hit = 1
+                            else kept = (kept == "" ? f[i] : kept " " f[i])
+                        }
+                        if (hit) {
+                            if (kept != "") print f[1] " " kept
+                            next
+                        }
                     }
                     print orig
                 }' /etc/hosts > "$ht"; then
                 chmod --reference=/etc/hosts "$ht" 2>/dev/null || chmod 644 "$ht"
                 chown --reference=/etc/hosts "$ht" 2>/dev/null || true
-                mv -f "$ht" /etc/hosts
+                mv -f "$ht" /etc/hosts 2>/dev/null || { cat "$ht" > /etc/hosts; rm -f "$ht"; }
             else
                 rm -f "$ht"; warn "/etc/hosts 改写失败（原文件未动）"
             fi
@@ -289,7 +345,12 @@ cmd_uninstall() {
         nft delete table ip soco_sink 2>/dev/null || true
     fi
 
-    ok "已卸载；/etc/soga 下的配置与实例目录未删除"
+    if [[ "$purge" -eq 1 ]]; then
+        rm -rf "$CONF_DIR" /etc/soco /etc/so
+        ok "已彻底卸载（配置已一并删除）"
+    else
+        ok "已卸载；$CONF_DIR 下的配置与实例目录未删除"
+    fi
 }
 
 menu() {
@@ -323,7 +384,7 @@ main() {
         log|logs)       cmd_log "$@" ;;
         config|conf)    cmd_config "$@" ;;
         update|upgrade) cmd_update "$@" ;;
-        uninstall)      cmd_uninstall ;;
+        uninstall)      cmd_uninstall "$@" ;;
         version|v)      cmd_version ;;
         ''|menu|help|-h|--help) menu ;;
         *) menu ;;

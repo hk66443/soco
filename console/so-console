@@ -64,10 +64,10 @@ except Exception:
     pass
 
 DEF = {
-    'pkg': '/root/so',
-    'bin_dir': '/usr/local/soco',
-    'conf': '/etc/soga/soga.conf',
-    'inst_dir': '/etc/soga',
+    'pkg': os.environ.get('SO_DEST') or '/root/so',
+    'bin_dir': os.environ.get('SO_BIN_DIR') or '/usr/local/soco',
+    'conf': os.environ.get('SO_CONF') or '/etc/soga/soga.conf',
+    'inst_dir': os.environ.get('SOCO_CONF_DIR') or '/etc/soga',
     'service': 'soco',
     'port': '',
     'arch': '',
@@ -337,11 +337,12 @@ def sh(cmd, timeout=180, env=None):
         return 127, str(e)
 
 
-DEPLOY_LOCK = '/tmp/.so-console.deploy.lock'
+DEPLOY_LOCK = '/var/lock/soco-ops.lock' if Path('/var/lock').is_dir() else '/tmp/.so-console.deploy.lock'
 
 
 def deploy_lock():
-    """部署互斥：两个 install 同时跑会互相踩（同一批 unit / sink / hosts）。
+    """跨脚本统一写锁（与 install.sh / soco-multi.sh 共用 /var/lock/soco-ops.lock）：
+    防止 install / inst new / inst remove / rollback / uninstall 并发踩踏同一批配置/单元/hosts。
 
     成功返回打开的文件对象（进程退出自动释放），拿不到返回 None。
     """
@@ -349,16 +350,19 @@ def deploy_lock():
         import fcntl
     except ImportError:
         return True                            # 没有 fcntl（非 Linux）就不拦
-    try:
-        f = open(DEPLOY_LOCK, 'w')
+    for lock_path in (DEPLOY_LOCK, '/tmp/.so-console.deploy.lock'):
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+            f = open(lock_path, 'w')
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                return None
+            return f
         except OSError:
-            f.close()
-            return None
-        return f
-    except OSError:
-        return None
+            continue
+    return None
 
 
 def out(cmd):
@@ -882,9 +886,10 @@ def reuse_or_new_soga_key(a, conf_path):
 UNITS = {
     'soco.service': """[Unit]
 Description=soco node (managed by so-console)
-# 授权 sink 必须先就位：sink 没起来时 soco 启动阶段会撞上 600 s 授权检查（历史停摆 641 s）
-After=network-online.target soco-licence-sink.service
-Wants=network-online.target soco-licence-sink.service
+# 授权 sink 与 nft dnat 必须先就位：sink 没起来时 soco 启动阶段会撞上 600 s 授权检查（历史停摆 641 s）
+After=network-online.target soco-licence-sink.service soco-sink-redirect.service
+Wants=network-online.target soco-licence-sink.service soco-sink-redirect.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -904,8 +909,9 @@ WantedBy=multi-user.target
 """,
     'soco@.service': """[Unit]
 Description=soco node instance %i (managed by so-console)
-After=network-online.target soco-licence-sink.service
-Wants=soco-licence-sink.service
+After=network-online.target soco-licence-sink.service soco-sink-redirect.service
+Wants=soco-licence-sink.service soco-sink-redirect.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -925,6 +931,7 @@ WantedBy=multi-user.target
     'soco-licence-sink.service': """[Unit]
 Description=soco licence sink (fast-fail TLS)
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -938,6 +945,8 @@ WantedBy=multi-user.target
     'soco-sink-redirect.service': """[Unit]
 Description=dnat 127.0.0.1:443 -> licence sink
 After=soco-licence-sink.service
+Wants=soco-licence-sink.service
+Before=soco.service
 
 [Service]
 Type=oneshot
@@ -952,9 +961,11 @@ WantedBy=multi-user.target
     'soco-watchdog.service': """[Unit]
 Description=soco watchdog (real handshake probe)
 After=soco.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=SO_BIN_DIR={bin_dir}
 Environment=PROBE_EVERY=30
 Environment=FAILS_TO_RESTART=3
 Environment=PREEMPT_SECONDS=0
@@ -1339,23 +1350,62 @@ def resolve_cert_files(cert_input, key_input='', domain=''):
     return str(cp), str(kp), ''
 
 
+def validate_cert_pair(cert_file, key_file):
+    """校验证书与私钥的有效性、公私钥匹配及过期状态。返回 (err_msg, warn_msg)。
+
+    - 仅当 openssl 可用时执行深度校检；
+    - 证书解析失败 / 私钥解析失败 / 公私钥不匹配 → err_msg 非空（阻断写入，避免 soco 起不来）；
+    - 证书已过期或 7 天内即将过期 → warn_msg 非空（明确告警，不阻断允许跳过校验的测试场景）。
+    """
+    if not shutil.which('openssl'):
+        return '', ''
+    rc_c, pub_c = sh(['openssl', 'x509', '-in', str(cert_file), '-noout', '-pubkey'], timeout=15)
+    if rc_c != 0 or 'BEGIN PUBLIC KEY' not in pub_c:
+        return '证书文件无法解析为有效 X.509 证书：%s' % cert_file, ''
+    rc_k, pub_k = sh(['openssl', 'pkey', '-in', str(key_file), '-pubout'], timeout=15)
+    if rc_k != 0 or 'BEGIN PUBLIC KEY' not in pub_k:
+        return '私钥文件无法解析（格式损坏或带口令加密？）：%s' % key_file, ''
+    if pub_c.strip() != pub_k.strip():
+        return '证书与私钥不匹配：%s 与 %s 不是同一对密钥' % (cert_file, key_file), ''
+    rc_exp0, _ = sh(['openssl', 'x509', '-in', str(cert_file), '-noout', '-checkend', '0'], timeout=15)
+    if rc_exp0 != 0:
+        return '', '证书已过期：%s（请尽快续签；若客户端未跳过校验将握手失败）' % cert_file
+    rc_exp7, _ = sh(['openssl', 'x509', '-in', str(cert_file), '-noout', '-checkend', '604800'], timeout=15)
+    if rc_exp7 != 0:
+        return '', '证书将在 7 天内过期：%s（建议尽快续签）' % cert_file
+    return '', ''
+
+
 def self_cert(cert_dir, domain):
-    """生成自签证书（10 年），返回 (cert_file, key_file)。域名变化时自动重新签发。"""
+    """生成自签证书（10 年），返回 (cert_file, key_file)。域名变化或剩余有效期 <30 天时自动重新签发。"""
     cert_dir = Path(cert_dir)
     cert_dir.mkdir(parents=True, exist_ok=True)
     crt, key = cert_dir / 'cert.pem', cert_dir / 'key.pem'
     want_cn = (domain or 'localhost').strip()
     if crt.is_file() and key.is_file():
         rc_sub, sub = sh(['openssl', 'x509', '-in', str(crt), '-noout', '-subject'], timeout=15)
-        if rc_sub == 0 and ('CN = %s' % want_cn in sub or 'CN=%s' % want_cn in sub):
+        rc_val, _ = sh(['openssl', 'x509', '-in', str(crt), '-noout', '-checkend', '2592000'], timeout=15)
+        if rc_sub == 0 and rc_val == 0 and ('CN = %s' % want_cn in sub or 'CN=%s' % want_cn in sub):
             return str(crt), str(key)
-    rc, s = sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
-                '-keyout', str(key), '-out', str(crt),
-                '-subj', '/CN=%s' % want_cn,
-                '-addext', 'subjectAltName=DNS:%s' % want_cn])
-    if rc != 0:
-        raise RuntimeError('生成自签证书失败: %s' % s[:120])
-    os.chmod(key, 0o600)
+    tmp_crt = cert_dir / ('.cert.pem.tmp.%d' % os.getpid())
+    tmp_key = cert_dir / ('.key.pem.tmp.%d' % os.getpid())
+    try:
+        rc, s = sh(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
+                    '-keyout', str(tmp_key), '-out', str(tmp_crt),
+                    '-subj', '/CN=%s' % want_cn,
+                    '-addext', 'subjectAltName=DNS:%s' % want_cn])
+        if rc != 0:
+            raise RuntimeError('生成自签证书失败: %s' % s[:120])
+        os.chmod(tmp_key, 0o600)
+        os.chmod(tmp_crt, 0o644)
+        os.replace(str(tmp_key), str(key))
+        os.replace(str(tmp_crt), str(crt))
+    finally:
+        for p in (tmp_crt, tmp_key):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
     return str(crt), str(key)
 
 
@@ -1792,6 +1842,12 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
             if cerr:
                 step(i, n_steps, '写入配置（主控信息 + 证书）', 'fail', cerr)
                 return 3
+            verr, vwarn = validate_cert_pair(cf, kf)
+            if verr:
+                step(i, n_steps, '写入配置（主控信息 + 证书）', 'fail', verr)
+                return 3
+            if vwarn:
+                warn(vwarn)
             cert['cert_file'], cert['key_file'] = cf, kf
         elif cert.get('mode') in ('http', 'dns'):
             cert_dir.mkdir(parents=True, exist_ok=True)
@@ -2044,9 +2100,12 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                     if tries > 1:
                         warn('首轮握手未全通过，等 15 s 复测（重启后仍在拉用户）')
                         time.sleep(15)
-                    # 实例验证必须用**实例自己的配置**拉用户/端口：probe_many.py 默认读主配置，
-                    # 不传 SO_PROBE_CONF 会把「主实例通」当成「实例通」（之前在实例部署里误判 PASS）
-                    probe_env = None if main_inst else {'SO_PROBE_CONF': str(conf_path)}
+                    # 统一显式传 SO_PROBE_CONF / SO_BIN_DIR / SO_SBOX，消除自定义路径下的隐式假设
+                    probe_env = {
+                        'SO_PROBE_CONF': str(conf_path),
+                        'SO_BIN_DIR': str(ctx['bin_dir']),
+                        'SO_SBOX': str(sb),
+                    }
                     rc, s = sh(['python3', str(script), '3', '1,2,3'], timeout=300, env=probe_env)
                     line = [l for l in s.splitlines() if l.startswith('TOTAL')]
                     if rc == 0:
@@ -2424,9 +2483,14 @@ def cmd_probe(c, a):
     cmd = ['python3', '-u', str(script), n]
     if idx:
         cmd.append(idx)
+    probe_env = {
+        'SO_PROBE_CONF': str(c['conf']),
+        'SO_BIN_DIR': str(c['bin_dir']),
+        'SO_SBOX': str(sb),
+    }
     head('真实握手  %s' % ' '.join(cmd[2:]))
     t0 = time.time()
-    rc, s = sh(cmd, timeout=7200)
+    rc, s = sh(cmd, timeout=7200, env=probe_env)
     total_ok = total_n = None
     for ln in s.splitlines():
         ln = ln.strip()
@@ -2620,11 +2684,24 @@ def cmd_inst(c, a):
                 return 2
             if not yes and not confirm('确认删除实例 %s（停服 + 删配置）？' % name):
                 return 0
+            lk = deploy_lock()
+            if lk is None:
+                bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
+                return 2
             sh(['systemctl', 'disable', '--now', sv])   # --now 会同时 stop，不会留僵尸进程
             (d / ('%s.conf' % name)).unlink(missing_ok=True)
             shutil.rmtree(Path(c['inst_dir']) / 'instances' / name, ignore_errors=True)  # 实例私有日志目录
+            shutil.rmtree(Path(c['bin_dir']) / 'cert' / name, ignore_errors=True)        # 实例私有自签证书目录
+            sh(['systemctl', 'daemon-reload'])
             ok('已删除 %s' % name)
         else:
+            lk = deploy_lock()
+            if lk is None:
+                bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
+                return 2
+            if act in ('start', 'restart'):
+                for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+                    sh(['systemctl', 'start', dep_u])
             sh(['systemctl', act, sv])
             ok('%s %s → %s' % (act, name, svc_state(sv)))
         return cmd_inst(c, argparse.Namespace(action='list'))
@@ -2687,7 +2764,7 @@ def cmd_backup(c, a):
             # 别把上一次的备份/编译缓存打进新备份：否则每备份一次都变大一截。
             # 注意 `.bak.` 出现在文件名中间（soco-watchdog.py.bak.2026…），不能用 '/.bak.'。
             n = '/' + ti.name.replace('\\', '/').lstrip('/')
-            if '__pycache__' in n or '.bak.' in n or n.endswith('.pyc'):
+            if '__pycache__' in n or '.bak.' in n or '.new.' in n or '.tmp' in n or n.endswith('.pyc'):
                 return None
             # 实例私有日志/缓存目录（/etc/soga/instances/<name>/）不备份：可能很大且可重建。
             # 注意目录条目本身叫 `…/instances`（结尾没有斜杠），所以不能写 '/instances/'。
@@ -2743,7 +2820,7 @@ def cmd_rollback(c, a):
             return 2
         rows = [[i + 1, p.name, '%d KB' % (p.stat().st_size // 1024)] for i, p in enumerate(cands)]
         table(rows, ['#', '备份', '大小'])
-        sel = ask('选择 #（回车取消）', default='', valid=r'\d*')
+        sel = ask('选择 #（回车取消）', allow_empty=True, valid=r'\d*')
         if not sel:
             return 0
         n = int(sel)
@@ -2757,6 +2834,10 @@ def cmd_rollback(c, a):
             return 2
         if not confirm('确认用 %s 覆盖当前 %s 与配置目录？' % (pick.name, c['bin_dir'])):
             return 0
+    lk = deploy_lock()
+    if lk is None:
+        bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
+        return 2
     # tar 成员名不带前导 /，这里统一成无前导 / 的规范形式再比
     allowed = tuple(posixpath.normpath(str(Path(p))).lstrip('/')
                     for p in (c['bin_dir'], c['inst_dir']))
@@ -2795,7 +2876,21 @@ def cmd_rollback(c, a):
             % ('缺 soco' if not soco_m else 'soco 只有 %d' % soco_m[0].size, want_soco))
         warn('要恢复就先用 so-console backup 生成备份，别手工塞 tar（或 --file 指向错文件了）')
         return 4
+
+    # 先停 watchdog，再停主服务与全部运行中的多实例，避免解包途中被 watchdog 拉起或因占用触发 ETXTBSY
+    wd_was_active = svc_state('soco-watchdog') == 'active'
+    active_insts = [n for n in _list_inst_names(c) if svc_state(inst_service(c, n)) == 'active']
+    if wd_was_active:
+        sh(['systemctl', 'stop', 'soco-watchdog'])
     sh(['systemctl', 'stop', c['service']])
+    for iname in active_insts:
+        sh(['systemctl', 'stop', inst_service(c, iname)])
+    # 解包前先 unlink 可执行二进制，彻底规避任何残留进程映射导致的 Text file busy
+    for bname in ('soco', 'libsoco.so', 'sing-box-probe'):
+        try:
+            (Path(c['bin_dir']) / bname).unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         with tarfile.open(pick, 'r:gz') as t:
             for m in t.getmembers():
@@ -2818,7 +2913,23 @@ def cmd_rollback(c, a):
         bad('回滚后 %s 不正常（%s 字节）；请手动处理或重新 SO_FORCE_BIN=1 装二进制'
             % (got, got.stat().st_size if got.exists() else 0))
         return 5
+    try:
+        os.chmod(got, 0o755)
+        libf = Path(c['bin_dir']) / 'libsoco.so'
+        if libf.is_file():
+            os.chmod(libf, 0o600)
+        for cf in Path(c['inst_dir']).glob('*.conf'):
+            os.chmod(cf, 0o600)
+    except OSError:
+        pass
+    for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+        sh(['systemctl', 'start', dep_u])
     sh(['systemctl', 'start', c['service']])
+    for iname in active_insts:
+        if (Path(c['inst_dir']) / ('%s.conf' % iname)).is_file():
+            sh(['systemctl', 'start', inst_service(c, iname)])
+    if wd_was_active:
+        sh(['systemctl', 'start', 'soco-watchdog'])
     # 回滚后同样要等端口就绪：以前 start 完立刻打状态，用户看到 DOWN 以为回滚失败
     st = svc_state(c['service'])
     if st != 'active':
@@ -2952,6 +3063,13 @@ def _unit_names(c):
                 names.append(ln.name)
     except OSError:
         pass
+    # 兜底扫描 systemd 当前已加载/残留的 soco@*.service（即使 .conf 已被删或未 enable）
+    if shutil.which('systemctl'):
+        for ln in out(['systemctl', 'list-units', '--type=service', '--all',
+                       '--no-legend', '--no-pager', 'soco@*.service']).splitlines():
+            tok = ln.lstrip('●* ').split()[0] if ln.strip() else ''
+            if tok.startswith('soco@') and tok.endswith('.service') and tok not in names:
+                names.append(tok)
     return names
 
 
@@ -2967,29 +3085,41 @@ def nft_uninstall_cmds():
 
 
 def strip_hosts_lines(path, hosts):
-    """删掉 hosts 里本项目加的授权域名行，**原子写回**，返回删除条数。
+    """删掉 hosts 里本项目加的授权域名条目，**原子写回**，返回清理条数。
 
-    - 只匹配「注释去掉后最后一个字段是这些域名」的行，避免误删注释里偶然出现的域名；
-    - 先写临时文件再 os.replace：中途被杀不会留下半截 /etc/hosts（那是 DNS 全挂）。
+    - 忽略注释行（注释里偶然提到的域名原样保留）；
+    - 检查非注释行的全部主机名字段（不区分大小写）：若同一行混写了 localhost 等其它主机名，
+      仅剥离本项目授权域名、**绝不误删 localhost**；
+    - 先写临时文件再 os.replace（容器挂卷不支持 rename 时回退直接覆写）。
     """
     p = Path(path)
-    lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+    orig = p.read_text(encoding='utf-8', errors='replace')
+    lines = orig.splitlines()
+    hset = {h.lower() for h in hosts}
     kept, removed = [], 0
     for ln in lines:
         body = ln.split('#', 1)[0].strip()
         fields = body.split()
-        if fields and fields[-1] in hosts:
+        if len(fields) >= 2 and any(f.lower() in hset for f in fields[1:]):
+            others = [f for f in fields[1:] if f.lower() not in hset]
             removed += 1
+            if others:
+                kept.append('%s %s' % (fields[0], ' '.join(others)))
             continue
         kept.append(ln)
     if removed:
-        tmp = p.with_name(p.name + '.so-tmp')
-        tmp.write_text('\n'.join(kept) + '\n', encoding='utf-8')
+        new_text = ('\n'.join(kept) + '\n') if kept else ''
+        tmp = p.with_name('.' + p.name + '.so-tmp')
+        tmp.write_text(new_text, encoding='utf-8')
         try:
             os.chmod(tmp, p.stat().st_mode & 0o7777)
         except OSError:
             pass
-        os.replace(str(tmp), str(p))
+        try:
+            os.replace(str(tmp), str(p))
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            p.write_text(new_text, encoding='utf-8')
     return removed
 
 
@@ -3016,14 +3146,19 @@ def cmd_uninstall(c, a):
             return 2
         if not confirm('确认卸载（服务会停、目录会删）？'):
             return 0
+    lk = deploy_lock()
+    if lk is None:
+        bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
+        return 2
 
     fails = 0
-    # 只 stop/disable 真正存在的单元：以前把 _unit_names() 里猜的名字全喂给 systemctl，
-    # 不存在的单元会刷一屏 "Unit xxx.service not loaded"，看着像卸载失败
+    # 凡是磁盘存在 unit 文件、wants 软链、或 systemd 当前 loaded/active 的单元全部停用
     us_dir = Path('/etc/systemd/system')
     wants = us_dir / 'multi-user.target.wants'
-    present = [u for u in units
-               if (us_dir / u).exists() or (wants / u).exists()]
+    present = []
+    for u in units:
+        if (us_dir / u).exists() or (wants / u).exists() or svc_state(u) in ('active', 'activating', 'reloading', 'failed'):
+            present.append(u)
     for u in present:
         sh(['systemctl', 'stop', u])
         sh(['systemctl', 'disable', u])
@@ -3034,6 +3169,11 @@ def cmd_uninstall(c, a):
             except OSError as e:
                 warn('删不掉 %s：%s' % (f, e))
                 fails += 1
+        for f in Path('/etc/systemd/system').glob('*.target.wants/' + pat):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
     shutil.rmtree('/etc/systemd/system/soga.service.d', ignore_errors=True)
     sh(['systemctl', 'daemon-reload'])
     sh(['systemctl', 'reset-failed'])
@@ -3062,6 +3202,8 @@ def cmd_uninstall(c, a):
             warn('删不掉 %s（权限？）' % d)
             fails += 1
     for f in ('/var/log/soco-watchdog.log', '/var/log/soco-watchdog.log.1',
+              '/var/log/soco-routes-guard.log', '/var/tmp/soco-watchdog-sbox.err',
+              '/var/lock/soco-routes-guard.lock',
               '/usr/local/bin/so-console', '/usr/bin/so-console', '/usr/bin/soco', '/usr/bin/soga',
               '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
         try:
@@ -3069,9 +3211,12 @@ def cmd_uninstall(c, a):
         except OSError:
             pass
     for g in ('/tmp/probe-multi-*', '/var/tmp/probe-multi-*', '/var/tmp/so-bin.*',
-              '/var/tmp/so-clone.*', '/var/tmp/so-src.*', '/var/tmp/so-sb.*'):
+              '/var/tmp/so-clone.*', '/var/tmp/so-src.*', '/var/tmp/so-sb.*', '/var/tmp/so-resolv.*'):
         for p in Path('/').glob(g.lstrip('/')):
-            shutil.rmtree(str(p), ignore_errors=True)
+            if p.is_dir():
+                shutil.rmtree(str(p), ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
     ok('已删除目录与日志')
 
     # hosts：只删本项目加的 4 条（原子写回，见 strip_hosts_lines 的说明）

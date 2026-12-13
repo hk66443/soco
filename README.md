@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh | bash
 - TLS 协议（`vmess` / `trojan` / `anytls` / `hysteria`）需加证书参数：`--cert-mode panel|self|file|http|dns`
   - 自签：`--cert-mode self --cert-domain node.example.com`
   - 已有证书（支持直接填目录自动识别）：`--cert-mode file --cert-domain vowa88.top --cert-dir /etc/soga3/`
-- 环境变量：`SO_SKIP_PULL=1`（不更新代码）、`SO_SKIP_BIN=1`（不下载二进制）、`SO_SKIP_PROBE_BIN=1`（不下载 `sing-box-probe`）、`SO_FORCE_BIN=1`（强制覆盖二进制）、`SO_GH_PROXY=https://...`（指定 GitHub 镜像）
+- 环境变量：`SO_SKIP_PULL=1`（不更新代码）、`SO_SKIP_BIN=1`（不下载二进制）、`SO_SKIP_PROBE_BIN=1`（不下载 `sing-box-probe`）、`SO_FORCE_BIN=1`（强制覆盖二进制）、`SO_FORCE_PROBE_BIN=1`（强制重装 `sing-box-probe`）、`SO_SINGBOX_VER=v1.14.9`、`SO_GH_PROXY=https://...`（指定 GitHub 镜像）、`SO_SKIP_DEPS=1`、`SO_SKIP_IPV6_FIX=1`、`SO_DEST=/root/so`、`SO_BIN_DIR=/usr/local/soco`
 
 ## 常用命令
 

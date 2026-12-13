@@ -2,9 +2,11 @@
 Description=soco watchdog - multi-protocol real handshake probe + auto restart on stall
 After=soco.service
 Wants=soco.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=SO_BIN_DIR=/usr/local/soco
 Environment=PROBE_EVERY=30
 Environment=FAILS_TO_RESTART=3
 Environment=PREEMPT_SECONDS=0
