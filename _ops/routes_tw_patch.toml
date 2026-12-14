@@ -25,5 +25,5 @@ listen=""
 type="ss"
 server="node-tw.nfdns.xyz"
 port=20558
-password="<REDACTED-NF-PASSWORD>-200e-4b79-900e-bd125a77c611"
+password="<REDACTED-NF-PASSWORD>"
 cipher="chacha20-ietf-poly1305"

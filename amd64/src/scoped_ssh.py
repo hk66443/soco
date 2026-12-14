@@ -19,7 +19,7 @@ import paramiko
 HERE=Path(__file__).resolve().parent
 HOST='AMD_IP'
 REMOTE_ROOT='/root/soco-verified-tests'
-KNOWN_HOSTS=HERE.parent/'vps_known_hosts_141_148_139_236'
+KNOWN_HOSTS=HERE.parent/os.environ.get('VPS_KNOWN_HOSTS', 'vps_known_hosts')
 
 
 def check_remote(path):

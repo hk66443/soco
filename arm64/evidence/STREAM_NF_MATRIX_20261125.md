@@ -14,9 +14,9 @@ soco 日志证明路由命中正确、出站连接已建立：
 
 ```
 user 1635 access address: www.netflix.com:443
-domain www.netflix.com resolved: [207.45.72.1 ...]
+domain www.netflix.com resolved: [<TARGET_IP> ...]
 tcp proxy dial ARM_LAN_IP:59236 -> node-us.nfdns.xyz:38383 (www.netflix.com:443)
-start tcp relay: ... remote(104.238.222.105:38383)
+start tcp relay: ... remote(<EXIT_IP_US>:38383)
 end tcp relay:   ...（无数据返回，24 s 后结束）
 ```
 
@@ -25,7 +25,7 @@ end tcp relay:   ...（无数据返回，24 s 后结束）
 在 AMD 上用 `/tmp/sing-box` **直接连 NF 的 ss 出站（不经 soco）**：
 
 ```
-node-us:38383 → ifconfig.co 200（出口 104.238.222.105，US）
+node-us:38383 → ifconfig.co 200（出口 <EXIT_IP_US>，US）
 node-us:38383 → netflix 000（25 s 超时）
 node-us:38383 → chatgpt 000（TLS unexpected eof）
 ```
@@ -36,12 +36,12 @@ node-us:38383 → chatgpt 000（TLS unexpected eof）
 
 | 节点 | 出口 | netflix | chatgpt | disney+ | hbo | prime |
 |---|---|---|---|---|---|---|
-| us（38383） | 104.238.222.105 US | 000 | 000 | 000 | 000 | 200 |
-| hk（38888） | 154.88.64.34 HK | 000 | 000 | 000 | 200 | 200 |
-| **tw（20558）** | 114.42.192.32 TW | **302** | **200** | **200** | **200** | **200** |
-| kr（23355） | 83.147.61.2 HK | 302 | 000 | 200 | 000 | 200 |
-| sg（20955） | 104.192.92.193 SG | 302 | 000 | 200 | 200 | 200 |
-| jp（38123） | 141.11.131.10 JP | 000 | 000 | - | - | - |
+| us（38383） | `<EXIT_IP_US>` US | 000 | 000 | 000 | 000 | 200 |
+| hk（38888） | `<EXIT_IP_HK>` HK | 000 | 000 | 000 | 200 | 200 |
+| **tw（20558）** | `<EXIT_IP_TW>` TW | **302** | **200** | **200** | **200** | **200** |
+| kr（23355） | `<EXIT_IP_KR>` HK | 302 | 000 | 200 | 000 | 200 |
+| sg（20955） | `<EXIT_IP_SG>` SG | 302 | 000 | 200 | 200 | 200 |
+| jp（38123） | `<EXIT_IP_JP>` JP | 000 | 000 | - | - | - |
 | uk（25253） | 连接失败 | 000 | 000 | - | - | - |
 
 结论：
@@ -62,7 +62,7 @@ rules=[ "geosite:netflix", "domain:netflix.com", "domain:nflxvideo.net", "domain
 type="ss"
 server="node-tw.nfdns.xyz"
 port=20558
-password="<REDACTED-NF-PASSWORD>-200e-4b79-900e-bd125a77c611"
+password="<REDACTED-NF-PASSWORD>"
 cipher="chacha20-ietf-poly1305"
 ```
 

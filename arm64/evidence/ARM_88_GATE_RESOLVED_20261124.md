@@ -211,7 +211,7 @@ curl.exe -s -x socks5h://127.0.0.1:21191 https://www.cloudflare.com/cdn-cgi/trac
 ### 7.6 用住宅代理池伪装「人数」的多 IP 压测（2026-11-24 晚）
 
 代理池：`gate.kookeey.info:1000`，100 条轮换会话（`<REDACTED>` / `<REDACTED>-US-<id>-5h`），
-每条出口是美国住宅 IP（抽样：`73.180.70.218`、`73.86.251.202`、`73.149.13.7`、`72.175.117.132`、`206.251.95.228`）。
+每条出口是美国住宅 IP（抽样：`<PROXY_EXIT_IP_1>`、`<PROXY_EXIT_IP_2>`、`<PROXY_EXIT_IP_3>`、`<PROXY_EXIT_IP_4>`、`<PROXY_EXIT_IP_5>`）。
 
 链路做法：`sing-box` 的 `http` outbound 作为 `detour`，把 `vless + REALITY + xtls-rprx-vision`
 套在代理之上（`_ops/gen_proxy_fan.py` 生成，一条 socks 入口对应一条代理、一条 vless 出口）。

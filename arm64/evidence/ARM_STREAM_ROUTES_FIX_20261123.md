@@ -3,7 +3,7 @@
 > 结论先行：**soco 一直是好的；坏的是 `routes.toml` 的加载**。文件在 07:29 被写坏过一次，
 > soco 的 fs watcher 只在变更瞬间尝试加载、失败后**不会自动重试**，于是内存里的 routes 退回 0 条，
 > Netflix / ChatGPT / Disney 全部走直连（德国 云厂商 IP），表现就是"流媒体不行"。
-> 已修复并实测生效：routes num: 10，netflix/chatgpt 走 `node-us.nfdns.xyz:38383`（104.238.222.105）。
+> 已修复并实测生效：routes num: 10，netflix/chatgpt 走 `node-us.nfdns.xyz:38383`（`<EXIT_IP_US>`）。
 
 ## 1. 现场事实（2026-11-23 13:05 UTC 实测）
 
@@ -47,10 +47,10 @@ so**-license-guard.sh[2407912]: so** 授权失败，拒绝启动 (PID 2407911)
 07:29:22  load routes config ... success, routes num: 0      ← 被还原成 56 字节空配置
 07:29:23  ERROR ... failed: toml: line 317 ... unexpected EOF; expected '"'
 07:29:23  ERROR ... failed: toml: line 395 (routes.Outs.port) ... got '}' instead
-07:45:34  tcp direct dial → www.netflix.com:443 (207.45.73.1)   ← 直连，未解锁
+07:45:34  tcp direct dial → www.netflix.com:443 (<TARGET_IP>)   ← 直连，未解锁
 08:03:18  load routes config ... success, routes num: 10     ← 本轮修复后
 08:04:08  tcp proxy dial → node-us.nfdns.xyz:38383 (www.netflix.com:443)
-08:04:08  start tcp relay ... remote(104.238.222.105:38383)
+08:04:08  start tcp relay ... remote(<EXIT_IP_US>:38383)
 ```
 
 坏文件的来历：`/etc/so**/routes.toml` 模板里有 **`server="{Out}"` / `port={OutPort}` / `password="{UUID}"`**
@@ -67,7 +67,7 @@ so**-license-guard.sh[2407912]: so** 授权失败，拒绝启动 (PID 2407911)
 | 密码 | netflix HTTP | 出口 IP |
 |---|---|---|
 | `<REDACTED-PANEL-UUID>…`（面板节点 644 的 uuid） | **000**（握手失败） | — |
-| `<REDACTED-NF-PASSWORD>-200e-4b79-900e-bd125a77c611`（routes.toml 里用的） | **200** | 104.238.222.105 |
+| `<REDACTED-NF-PASSWORD>`（routes.toml 里用的） | **200** | `<EXIT_IP_US>` |
 
 即：**面板 node 的 uuid 只给客户端用；NF 解锁服务的密码是另一套账号 uuid（<REDACTED-NF-PASSWORD>…）。**
 往面板里"填 uuid"不会让解锁生效，也别把两者互换。
@@ -91,7 +91,7 @@ listen=""
 type="ss"
 server="node-us.nfdns.xyz"      # 原 node-uk.nfdns.xyz
 port=38383                       # 原 25253
-password="<REDACTED-NF-PASSWORD>-200e-4b79-900e-bd125a77c611"
+password="<REDACTED-NF-PASSWORD>"
 cipher="chacha20-ietf-poly1305"
 ```
 
@@ -103,7 +103,7 @@ cipher="chacha20-ietf-poly1305"
 2. **分流加载**：`load routes config ... success, routes num: 10, enable: true`；
 3. **真实链路**：本机 sing-box REALITY 客户端 → `ARM_IP:49999` →
    `netflix 200` / `chatgpt 200`，服务端日志 `tcp proxy dial → node-us.nfdns.xyz:38383`、
-   `tcp relay ... remote(104.238.222.105:38383)`；`49999` established 9 条。
+   `tcp relay ... remote(<EXIT_IP_US>:38383)`；`49999` established 9 条。
 
 ## 5. 遗留与建议
 

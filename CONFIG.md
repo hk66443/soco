@@ -85,7 +85,7 @@ so-console paths
 |---|---|---|---|
 | **`panel`** | 面板（节点里配置的证书：上传内容或面板侧申请） | 面板节点里把证书配好 | 只写 `cert_mode=panel` + `cert_domain`，节点侧不写路径 |
 | **`self`** | 本机自签（控制台用 openssl 生成，10 年） | 域名（可留空用 localhost） | 生成 `/usr/local/soco/cert/{cert.pem,key.pem}`，落成 `cert_mode=file` + 路径。**客户端需允许跳过校验** |
-| **`file`** | 你已有的证书 | 证书文件与私钥路径，或**直接填证书所在目录**（如 `/etc/soga3/`） | 自动按域名/常见名识别 `.crt/.pem` 与 `.key`，写 `cert_mode=file`、`cert_file`、`key_file`、`cert_domain` |
+| **`file`** | 你已有的证书 | 证书文件与私钥路径，或**直接填证书所在目录**（如 `/etc/ssl/certs/`） | 自动按域名/常见名识别 `.crt/.pem` 与 `.key`，写 `cert_mode=file`、`cert_file`、`key_file`、`cert_domain` |
 | **`http`** | 程序自己做 ACME HTTP-01 | 域名解析到本机、**80 端口公网可达** | 写 `cert_mode=http`、`cert_domain`；证书落到 `cert_file/key_file` |
 | **`dns`** | 程序自己做 ACME DNS-01 | 域名 + `dns_provider` + 该商的 API 凭证（环境变量） | 写 `cert_mode=dns`、`cert_domain`、`dns_provider` |
 
@@ -114,8 +114,8 @@ so-console install --node-id 12 --type trojan --url https://panel --webapi-key <
 so-console install --node-id 12 --type trojan --url https://panel --webapi-key <面板key> \
   --cert-mode file --cert-domain node.example.com \
   --cert-file /etc/ssl/fullchain.pem --cert-key /etc/ssl/privkey.pem
-so-console install --node-id 202 --type anytls --url https://panel --webapi-key <面板key> \
-  --cert-mode file --cert-domain vowa88.top --cert-dir /etc/soga3/
+so-console install --node-id 12 --type anytls --url https://panel.example.com --webapi-key <面板key> \
+  --cert-mode file --cert-domain node.example.com --cert-dir /etc/ssl/certs/
 
 # ACME
 so-console install --node-id 12 --type vmess --url https://panel --webapi-key <面板key> \

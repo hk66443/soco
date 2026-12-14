@@ -45,7 +45,7 @@ so-console install
   选择 [1]: 4
   面板地址（支持直接填域名，自动补全 https://）: https://panel.example.com
   webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）
-  面板密钥 webapi_key [回车=自动]: 3f9c1a7d2b4e60815c7a9e2d4b6f8031
+  面板密钥 webapi_key [回车=自动]: <面板给的通信密钥>
 
 ╭─ 证书（trojan 需要 TLS）
    1 · 由面板下发证书（xboard 节点里配的 cert_config / 上传内容）
@@ -54,7 +54,7 @@ so-console install
    4 · ACME HTTP-01（需要域名 + 80 端口，so** 自己申请）
    5 · ACME DNS-01（需要域名 + dns_provider）
   证书方式 [2]: 2
-  证书域名（SNI，如 vowa88.top）: node.example.com
+  证书域名（SNI，如 node.example.com）: node.example.com
 
   固定：type              · xboard / api=webapi
   固定：间隔              · pull/push 60s

@@ -262,8 +262,14 @@ def normalize_path(raw):
     # 兼容 Windows/Unix 路径分隔符：POSIX 下折叠重复 //，去掉目录末尾 /（根 / 除外）
     if os.name == 'posix':
         s = re.sub(r'/+', '/', s)
-        if not s.startswith('/') and (s.startswith('./') or s.startswith('../') or os.path.exists(s)):
-            s = os.path.abspath(s)
+        if not s.startswith('/'):
+            if os.path.exists(s):
+                s = os.path.abspath(s)
+            elif os.path.exists('/' + s):
+                # 容错：用户漏写前导斜杠（如 etc/ssl/certs/）且对应绝对路径存在时自动补 /
+                s = '/' + s
+            elif s.startswith('./') or s.startswith('../'):
+                s = os.path.abspath(s)
         if len(s) > 1:
             s = s.rstrip('/')
     else:
@@ -1252,8 +1258,8 @@ def _cert_dir_scan(directory, domain=''):
     """在目录中自动查找 (cert_file, key_file, err_msg)。
 
     匹配优先级：
-      1. 与 domain 精确匹配（如 vowa88.top.crt + vowa88.top.key）；
-      2. 通配/父域匹配（如 domain=a.vowa88.top 命中 vowa88.top.crt 或 _.vowa88.top.crt）；
+      1. 与 domain 精确匹配（如 node.example.com.crt + node.example.com.key）；
+      2. 通配/父域匹配（如 domain=a.example.com 命中 example.com.crt 或 _.example.com.crt）；
       3. 常见标准名（fullchain.pem/cert.pem/server.crt + privkey.pem/key.pem/server.key）；
       4. 目录内唯一的同前缀配对（如 foo.crt + foo.key）；
       5. 目录内唯一的一份证书文件 + 唯一的一份私钥文件。
@@ -1346,7 +1352,7 @@ def _cert_dir_scan(directory, domain=''):
 
 
 def resolve_cert_files(cert_input, key_input='', domain=''):
-    """解析手动证书路径：自动清洗空格/引号/尾斜杠，支持填具体文件，也支持只填目录（如 /etc/soga3/）。
+    """解析手动证书路径：自动清洗空格/引号/尾斜杠，支持填具体文件，也支持只填目录（如 /etc/ssl/certs/）。
 
     返回 (cert_file, key_file, err_msg)；成功时 err_msg == ''。
     """
@@ -2208,8 +2214,9 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     kv('服务', '%s.service (%s)' % (svc, svc_state(svc)))
     kv('配置文件', str(conf_path))
     kv('面板', url)
-    kv('面板密钥 webapi_key', '%s  %s（必须与面板一致）' % (key, key_note))
-    kv('授权密钥 soga_key', '%s（本工程不校验，可随意）' % soga_key)
+    shown_key = key if key_src == 'auto' else masked_key
+    kv('面板密钥 webapi_key', '%s  %s（必须与面板一致）' % (shown_key, key_note))
+    kv('授权密钥 soga_key', '%s…（本工程不校验，可随意）' % soga_key[:8])
     if cert.get('mode') and cert['mode'] != 'panel':
         kv('证书', '%s / %s' % (cert.get('cert_file', '-'), cert.get('key_file', '-')))
     elif cert.get('mode') == 'panel':
@@ -2251,7 +2258,7 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
         dn, derr = normalize_domain(cert['domain'])
         cert['domain'] = dn if not derr else clean_input(cert['domain'])
     while not cert['domain']:
-        raw_d = ask('证书域名（SNI，如 vowa88.top）')
+        raw_d = ask('证书域名（SNI，如 node.example.com）')
         dn, derr = normalize_domain(raw_d)
         if derr:
             warn(derr)
@@ -2263,7 +2270,7 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
         ok('本机自签：装的时候生成 cert/key 到 %s/cert/' % cfg_load()['bin_dir'])
     elif mode == 'file':
         while True:
-            raw_cin = ask('证书文件或目录（支持只填目录，如 /etc/soga3/）',
+            raw_cin = ask('证书文件或目录（支持只填目录，如 /etc/ssl/certs/）',
                           hint='支持目录或文件路径，自动去除首尾空格与引号')
             cin = normalize_path(raw_cin)
             if not cin:
@@ -2370,7 +2377,7 @@ def cmd_install(c, a):
             # 装完 soco 起不来（或裸跑），要人去猜原因。vless 走面板 REALITY，不算在内。
             bad('%s 需要证书：加 --cert-mode panel|self|file|http|dns'
                 % stype)
-            warn('例：--cert-mode self（本机自签）｜--cert-mode file --cert-dir /etc/soga3/')
+            warn('例：--cert-mode self（本机自签）｜--cert-mode file --cert-dir /etc/ssl/certs/')
             return 2
         cert, cerr = cert_from_args(a, stype, c, validate=True)
         if cerr:
@@ -4530,7 +4537,7 @@ USAGE = """so-console %s · 一键部署与运维控制台
 
 谁填什么
   客户：节点 ID、协议、面板地址(webapi_url)、面板通信密钥(webapi_key，必须与面板一致)
-  TLS 协议额外选：证书方式 panel|self|file|http|dns（file 支持直接填目录，如 /etc/soga3/）
+  TLS 协议额外选：证书方式 panel|self|file|http|dns（file 支持直接填目录，如 /etc/ssl/certs/）
   自动：soga_key（授权密钥，本工程不校验）、纯 IPv6 NAT64、缺 nft/依赖库/sing-box-probe 自动补装、hosts/nft/单元/端口/验证
   固定：type=xboard api=webapi 间隔 60s；日志默认 log_level=info（默认可读本地人数；极省磁盘用 --log-level error）
 

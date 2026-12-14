@@ -44,7 +44,7 @@
 `000` 时服务端日志的形态（N=92 的 `A.out`）：
 
 ```
-DEBUG  start handle client 149.118.32.107:61201 connection
+DEBUG  start handle client <CLIENT_IP>:61201 connection
 DEBUG  user 90 access address: www.cloudflare.com:443     ← 认证通过
 DEBUG  domain www.cloudflare.com resolved: [...]
 DEBUG  handle vless end                                    ← 立即结束，无 dial
