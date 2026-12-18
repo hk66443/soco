@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.3
+"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.4
 
 设计原则
   · 客户只填四项：节点 ID、协议、面板地址、面板通信密钥；其余（端口/间隔/日志/单元/证书/闸门）自动处理。
+  · VLESS + REALITY 的私钥 / 公钥 / Short ID 由 XBoard 面板配置并自动下发（soga.conf 无需填写），
+    部署时自动拉取核验面板 REALITY 参数，另提供 `reality gen/show` 辅助生成与查看。
   · **配置文件结构与原版 soga 2.18.1 模板逐行一致**（字段、顺序、注释分节全同）；
     install 是「合并写入」：客户在原版上已开的 dy_limit / redis_ip_limit / proxy_protocol
     等取值会保留，模板外的自定义键原样带走，不会被重装清掉。`conf check` 可审计差异。
@@ -10,6 +12,7 @@
   · 证书 file 模式支持直接填证书目录（自动按域名/常见文件名匹配 cert 与 key）。
   · 环境预检缺 nft / openssl / ss / libsoco 依赖库 或 缺 sing-box-probe 时自动补装；纯 IPv6 环境自动配置 NAT64/DNS64。
   · 流媒体分流已内置集成（11 routes 一键选地区 + 填 UUID + 自动补齐 geoip/geosite + 重启生效，amd64/arm64 通用）。
+  · 交互提示全部采用独立换行行 + 强制 flush，兼容普通 SSH、WebSSH 与带独立输入框的终端；向导全程支持 b 返回上一步 / q 取消。
   · install 幂等：重复执行 = 修复。
 
 两种用法
@@ -17,6 +20,7 @@
   so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <密钥>
 """
 import argparse
+import base64
 import json
 import os
 import posixpath
@@ -33,7 +37,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = '2.3'
+VERSION = '2.4'
 SINGBOX_VER = os.environ.get('SO_SINGBOX_VER', 'v1.14.9')
 ROUTES_BASE = (os.environ.get('SO_ROUTES_BASE') or 'https://config.nfdns.xyz').rstrip('/')
 ROUTES_STATE = Path(os.environ.get('SO_ROUTES_STATE', '/etc/so/routes-stream.json'))
@@ -69,11 +73,11 @@ if os.name == 'posix':
     os.environ['PATH'] = ':'.join(x for x in _cur_path if x)
 
 CFG = Path(os.environ.get('SO_CONSOLE_CONF', '/etc/so/console.conf'))
-try:                                    # never die on a cp936/latin console
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
-except Exception:
-    pass
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:                                # never die on a cp936/latin/LANG=C console
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
 
 DEF = {
     'pkg': os.environ.get('SO_DEST') or '/root/so',
@@ -97,7 +101,7 @@ FIXED = {                               # 固定参数：客户不需要填
 LOG_LEVELS = ('info', 'error')
 PROTOS = {
     '1': ('ss', 'Shadowsocks 2022（无证书）'),
-    '2': ('vless', 'VLESS（REALITY 由面板下发 / 或自备证书）'),
+    '2': ('vless', 'VLESS（默认 REALITY 由面板下发，免本地证书 / 也支持 TLS）'),
     '3': ('vmess', 'VMess（TLS，需要证书）'),
     '4': ('trojan', 'Trojan（TLS，需要证书）'),
     '5': ('anytls', 'AnyTLS（TLS，需要证书）'),
@@ -126,12 +130,16 @@ B, D, G, Y, R = '1', '2', '32', '33', '31'
 
 
 class Cancelled(Exception):
-    """用户在某个提问处按了 Ctrl+C / 输入流结束（EOF）。
+    """用户在某个提问处输入 q / 取消 / 按下 Ctrl+C / 输入流结束（EOF）。
 
     以前这里直接 raise SystemExit(130)：在管道、CI、`install.sh | bash` 这类没有 TTY
     的场景下，控制台会被「静默杀掉」，而不是取消当前操作。现在统一由 dispatch / 菜单
     捕获——非交互干净退出（130，不带 traceback），交互菜单里回到菜单。
     """
+
+
+class GoBack(Exception):
+    """用户在向导某一步输入 b / back，要求返回上一步修改。"""
 
 
 def rule(title=''):
@@ -195,13 +203,15 @@ def table(rows, headers):
 
 # ── 输入清洗与边界规范化（防复制带空格/零宽字符/引号/漏前缀/尾斜杠）─────────
 _INVIS_RX = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2060\ufeff\r\n]+')
-_ANSI_RX = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]')
+_ANSI_RX = re.compile(r'\x1b\[[0-9;?]*[A-Za-z~]')
+_CTRL_RX = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x1b]+')
 
 
 def clean_input(raw, strip_quotes=True):
-    """清洗交互或命令行输入：去掉 ANSI 转义、零宽字符/BOM、全角空格、首尾空白及成对引号。"""
+    """清洗交互或命令行输入：去掉 ANSI/括号粘贴转义、控制字符、零宽字符/BOM、全角空格、首尾空白及成对引号。"""
     s = _ANSI_RX.sub('', str(raw or ''))
     s = _INVIS_RX.sub('', s)
+    s = _CTRL_RX.sub('', s)
     s = s.replace('\u3000', ' ').strip()
     if strip_quotes and len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", '`'):
         s = s[1:-1].strip()
@@ -293,35 +303,91 @@ def normalize_inst_name(raw, main_stem='soga'):
     return s, ''
 
 
-def ask(label, default=None, valid=None, hint='', allow_empty=False, transform=None):
-    """问一个值。自动清洗不可见字符与首尾空白；allow_empty=True 时回车直接返回空串。"""
-    while True:
-        tail = ' [%s]' % default if default else (' [回车=自动]' if allow_empty else '')
-        try:
-            v = clean_input(input('  %s%s: ' % (label, col(D, tail))), strip_quotes=False)
-        except (EOFError, KeyboardInterrupt):
-            print()
-            raise Cancelled()
-
-        if not v and default:
-            v = default
-        if not v and allow_empty:
-            return ''
-        if v and transform is not None:
-            v = transform(v)
-        if v and (valid is None or re.fullmatch(valid, v)):
-            return v
-        if v:
-            warn(hint or '格式不对，请重输')
+def _nav_hint(allow_cancel=True, allow_back=False, allow_zero_cancel=False):
+    parts = []
+    if allow_back:
+        parts.append('b 返回上一步')
+    if allow_cancel:
+        parts.append('0/q 取消' if allow_zero_cancel else 'q 取消')
+    return ('（%s）' % '，'.join(parts)) if parts else ''
 
 
-def confirm(label, default='n'):
+def _read_line(header='', input_prefix='  > '):
+    """统一的交互行读取：先独立换行 print(..., flush=True) 输出提示，再用纯 ASCII 前缀读输入。
+
+    解决两类真实终端故障：
+      1. 部分 WebSSH / AI 终端 / 行缓冲通道会吞掉或覆盖未以换行结尾的 input(prompt) 提示语，
+         导致用户面对空白盲输、误按回车跳过关键项；
+      2. 把 ANSI 颜色码塞进 input(prompt) 会让 GNU readline 算错光标宽度，退格/粘贴错位。
+    """
+    if header:
+        print(header, flush=True)
     try:
-        v = clean_input(input('  %s [%s]: ' % (label, 'Y/n' if default == 'y' else 'y/N'))).lower()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        return input(input_prefix)
     except (EOFError, KeyboardInterrupt):
         print()
         raise Cancelled()
-    return (v or default) == 'y'
+    except UnicodeDecodeError:
+        warn('输入包含无法识别的字符，请重新输入')
+        return ''
+
+
+def ask(label, default=None, valid=None, hint='', allow_empty=False, transform=None,
+        allow_cancel=True, allow_back=False, allow_zero_cancel=False, empty_label='回车=跳过'):
+    """问一个值。提示独立换行输出确保所有终端可见；支持 q 取消 / b 返回上一步 / 必填空值告警。"""
+    nav = _nav_hint(allow_cancel=allow_cancel, allow_back=allow_back, allow_zero_cancel=allow_zero_cancel)
+    while True:
+        if default not in (None, ''):
+            tail = ' [默认: %s]' % default
+        elif allow_empty:
+            tail = ' [%s]' % empty_label
+        else:
+            tail = ''
+        header = '  %s %s%s%s' % (col(B, '▸'), label, col(D, tail), col(D, ' ' + nav) if nav else '')
+        v = clean_input(_read_line(header), strip_quotes=False)
+        low = v.lower()
+        if allow_back and low in ('b', 'back'):
+            raise GoBack()
+        if allow_cancel and (low in ('q', 'quit', 'exit', 'cancel', ':q')
+                             or (allow_zero_cancel and low == '0')):
+            raise Cancelled()
+
+        if not v and default not in (None, ''):
+            v = str(default)
+        if not v and allow_empty:
+            return ''
+        if not v:
+            warn('此项不能为空，请输入内容%s' % nav)
+            continue
+        if transform is not None:
+            v = transform(v)
+        if v and (valid is None or re.fullmatch(valid, v)):
+            return v
+        warn(hint or ('格式不对，请重输%s' % nav))
+
+
+def confirm(label, default='n', allow_back=False):
+    """二选一确认。独立行提示；支持 y/yes/是、n/no/否、q 取消、可选 b 返回；乱输入时告警重问。"""
+    opts = 'Y/n' if default == 'y' else 'y/N'
+    nav = '（y 确认 / n 取消%s）' % (' / b 返回修改' if allow_back else '')
+    header = '  %s %s [%s] %s' % (col(B, '▸'), label, opts, col(D, nav))
+    while True:
+        v = clean_input(_read_line(header)).lower()
+        if allow_back and v in ('b', 'back'):
+            raise GoBack()
+        if not v:
+            return default == 'y'
+        if v in ('y', 'yes', '是'):
+            return True
+        if v in ('n', 'no', '否', 'q', 'quit', 'cancel', 'exit'):
+            return False
+        warn('请输入 y（确认）或 n（取消）%s，直接回车默认 %s'
+             % ('，或输入 b 返回修改' if allow_back else '', default))
 
 
 # ══════════════════════════════════════════════════════════════ plumbing
@@ -365,6 +431,55 @@ def sh(cmd, timeout=180, env=None):
         return 124, 'timeout'
     except FileNotFoundError as e:
         return 127, str(e)
+
+
+def sh_stream(cmd, timeout=7200, env=None, on_line=None):
+    """流式执行长耗时子进程（如 probe all）：逐行实时回调/输出并同时收集完整文本。"""
+    e = None
+    if env:
+        e = dict(os.environ)
+        e.update(env)
+    try:
+        proc = subprocess.Popen(cmd, shell=isinstance(cmd, str),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding='utf-8', errors='replace',
+                                bufsize=1, env=e)
+    except FileNotFoundError as ex:
+        return 127, str(ex)
+    lines = []
+    t0 = time.time()
+    try:
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            lines.append(ln)
+            if on_line is not None:
+                on_line(ln.rstrip('\r\n'))
+            if timeout and (time.time() - t0) > timeout:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                return 124, ''.join(lines) + '\ntimeout'
+        rc = proc.wait(timeout=max(5, timeout - (time.time() - t0)) if timeout else None)
+        return rc, ''.join(lines)
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise Cancelled()
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        return 124, ''.join(lines) + '\ntimeout'
 
 
 DEPLOY_LOCK = '/var/lock/soco-ops.lock' if Path('/var/lock').is_dir() else '/tmp/.so-console.deploy.lock'
@@ -698,6 +813,135 @@ def panel_config(conf_path):
         return d if isinstance(d, dict) else None
     except Exception:
         return None
+
+
+def _as_dict(val):
+    """兼容面板将 tls_settings / cert_config 返回成 JSON 字符串或 dict。"""
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith('{'):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+    return {}
+
+
+def parse_panel_reality(pc):
+    """从面板 /UniProxy/config 响应中提取 VLESS TLS / REALITY 参数摘要。"""
+    if not isinstance(pc, dict):
+        return None
+    tls_raw = pc.get('tls')
+    try:
+        tls_mode = int(tls_raw) if tls_raw not in (None, '') else 0
+    except (TypeError, ValueError):
+        tls_mode = 0
+    ts = _as_dict(pc.get('tls_settings'))
+    return {
+        'tls': tls_mode,
+        'server_port': str(pc.get('server_port') or ''),
+        'network': str(pc.get('network') or 'tcp'),
+        'flow': str(pc.get('flow') or ''),
+        'server_name': str(ts.get('server_name') or pc.get('server_name') or ''),
+        'dest_port': str(ts.get('server_port') or '443'),
+        'private_key': str(ts.get('private_key') or ''),
+        'public_key': str(ts.get('public_key') or ''),
+        'short_id': str(ts.get('short_id') or ''),
+    }
+
+
+def print_panel_reality_summary(pc, stype='vless'):
+    """展示并核验面板下发的 VLESS REALITY 参数（私钥/公钥/Short ID 由 XBoard 面板下发，不写进 soga.conf）。"""
+    if (stype or '').lower() != 'vless' or not isinstance(pc, dict):
+        return
+    info = parse_panel_reality(pc)
+    if not info:
+        return
+    if info['tls'] == 2:
+        dest = ('%s:%s' % (info['server_name'] or '-', info['dest_port'] or '443'))
+        pk = info['private_key']
+        pbk = info['public_key']
+        sid = info['short_id']
+        kv('REALITY 来源', 'XBoard 面板自动下发（soga.conf 无需填写）')
+        kv('REALITY 伪装站点', dest)
+        kv('REALITY 私钥', (pk[:6] + '…（面板已配置）') if pk else col(R, '缺失！请到面板节点编辑页生成'))
+        kv('REALITY 公钥', pbk if pbk else col(R, '缺失！请到面板节点编辑页生成'))
+        kv('REALITY Short ID', sid or '(空)')
+        kv('VLESS flow', info['flow'] or col(Y, '(空 — 建议面板设为 xtls-rprx-vision)'))
+        if not pk or not pbk:
+            warn('面板该 VLESS+REALITY 节点缺少私钥或公钥：请到 XBoard 面板节点编辑页生成并保存'
+                 '（或用 so-console reality gen 生成后贴入面板）')
+    elif info['tls'] == 1:
+        kv('VLESS 传输安全', 'TLS（tls=1，SNI=%s）' % (info['server_name'] or '-'))
+    else:
+        kv('VLESS 传输安全', '无 TLS / 明文（tls=0）')
+
+
+def _x25519_public_from_private(priv_bytes):
+    """RFC 7748 X25519 标量乘（基点 u=9），零依赖计算对应 32 字节公钥。"""
+    p = (1 << 255) - 19
+    a24 = 121665
+    k = bytearray(priv_bytes)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    scalar = int.from_bytes(k, 'little')
+    x_1 = 9
+    x_2, z_2 = 1, 0
+    x_3, z_3 = x_1, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        k_t = (scalar >> t) & 1
+        swap ^= k_t
+        if swap:
+            x_2, x_3 = x_3, x_2
+            z_2, z_3 = z_3, z_2
+        swap = k_t
+        a = (x_2 + z_2) % p
+        aa = (a * a) % p
+        b = (x_2 - z_2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x_3 + z_3) % p
+        d = (x_3 - z_3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x_3 = pow((da + cb) % p, 2, p)
+        z_3 = (x_1 * pow((da - cb) % p, 2, p)) % p
+        x_2 = (aa * bb) % p
+        z_2 = (e * (aa + a24 * e)) % p
+    if swap:
+        x_2, x_3 = x_3, x_2
+        z_2, z_3 = z_3, z_2
+    u = (x_2 * pow(z_2, p - 2, p)) % p
+    return u.to_bytes(32, 'little')
+
+
+def generate_reality_keypair(ctx=None):
+    """生成 VLESS REALITY 所需的 X25519 私钥、公钥（RawURL Base64，与 xray/sing-box 一致）与 Short ID。
+
+    返回 (private_key, public_key, short_id, tool_name)。
+    """
+    short_id = secrets.token_hex(4)          # 8 位十六进制（兼容 XBoard 与所有客户端）
+    if ctx:
+        sb = probe_client(ctx)
+        if sb is not None:
+            rc, out_s = sh([str(sb), 'generate', 'reality-keypair'], timeout=10)
+            if rc == 0:
+                m_priv = re.search(r'PrivateKey:\s*(\S+)', out_s)
+                m_pub = re.search(r'PublicKey:\s*(\S+)', out_s)
+                if m_priv and m_pub:
+                    return m_priv.group(1), m_pub.group(1), short_id, 'sing-box'
+    raw_priv = bytearray(secrets.token_bytes(32))
+    raw_priv[0] &= 248
+    raw_priv[31] = (raw_priv[31] & 127) | 64
+    raw_pub = _x25519_public_from_private(bytes(raw_priv))
+    priv_b64 = base64.urlsafe_b64encode(bytes(raw_priv)).decode('ascii').rstrip('=')
+    pub_b64 = base64.urlsafe_b64encode(raw_pub).decode('ascii').rstrip('=')
+    return priv_b64, pub_b64, short_id, 'builtin-x25519'
 
 
 def parse_ss_ports(ss_output, pid=None):
@@ -1171,9 +1415,18 @@ def write_conf(path, node_id, stype, url, key, soga_key, cert=None, inst_name='m
         'cert_mode': '', 'cert_domain': '', 'cert_file': '', 'key_file': '', 'dns_provider': '',
     })
     cmode = (cert or {}).get('mode') or ''
-    if cmode == 'panel':
-        vals.update({'cert_mode': 'panel', 'cert_domain': cert.get('domain') or ''})
-    elif cmode:
+    if cmode in ('', 'panel', 'reality', 'none'):
+        # 官方 soga 2.18.1 的 cert_mode 仅接受 'http' / 'dns' / 'self' 或留空；
+        # VLESS REALITY 与面板下发证书场景必须将 cert_mode 留空，避免触发非法 cert_mode 报错。
+        vals.update({'cert_mode': '', 'cert_domain': (cert or {}).get('domain') or ''})
+    elif cmode == 'file':
+        # 手动证书（含本机自签落盘）填写 cert_file + key_file，cert_mode 按官方规范留空。
+        vals.update({'cert_mode': '',
+                     'cert_domain': cert.get('domain') or '',
+                     'cert_file': cert.get('cert_file') or '',
+                     'key_file': cert.get('key_file') or '',
+                     'dns_provider': ''})
+    else:
         vals.update({'cert_mode': cmode,
                      'cert_domain': cert.get('domain') or '',
                      'cert_file': cert.get('cert_file') or '',
@@ -1299,23 +1552,30 @@ def _cert_dir_scan(directory, domain=''):
                 return n[:-len(suf)]
         return p.stem.lower()
 
-    def _matches_dom(p, target):
+    def _matches_dom(p, target, is_parent=False):
         if not target:
             return False
         n = p.name.lower()
         st = _stem_of(p).lstrip('_.').lstrip('*.')
-        return (st == target or st.endswith('.' + target)
+        if is_parent:
+            # 父域通配匹配只认精确父域/通配证书（example.com / _.example.com / *.example.com），
+            # 绝不误命中同级子域（例如 a.example.com 不得命中 alpha.example.com.crt）。
+            return (st == target
+                    or n.startswith(target + '.')
+                    or n.startswith('_.' + target + '.')
+                    or n.startswith('*.' + target + '.'))
+        return (st == target
                 or n.startswith(target + '.')
                 or n.startswith('_.' + target + '.')
                 or n.startswith('*.' + target + '.')
                 or ('_' + target + '.') in n)
 
     # 1) 精确域名匹配  2) 父域通配匹配
-    for target in (dom, parent_dom):
+    for target, is_parent in ((dom, False), (parent_dom, True)):
         if not target:
             continue
-        mc = [f for f in certs if _matches_dom(f, target)]
-        mk = [f for f in keys if _matches_dom(f, target)]
+        mc = [f for f in certs if _matches_dom(f, target, is_parent=is_parent)]
+        mk = [f for f in keys if _matches_dom(f, target, is_parent=is_parent)]
         if mc and mk:
             # 优先 fullchain，其次精确 <target>.crt/.pem
             mc.sort(key=lambda f: (0 if 'fullchain' in f.name.lower() else 1,
@@ -1998,6 +2258,8 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         # - 多实例必须能从面板拉到 server_port，且不得与已有服务/实例撞端口；
         # - 主实例若能拉到 server_port 且被非 soco 进程占用，也提前明确告警。
         pc = panel_config(conf_path)
+        if pc and stype == 'vless':
+            print_panel_reality_summary(pc, stype=stype)
         if not main_inst:
             if not pc or not pc.get('server_port'):
                 step(i, n_steps, 'systemd 单元', 'fail',
@@ -2122,9 +2384,11 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
         expect = ''
         if not main_inst:
             expect = str((panel_config(conf_path) or {}).get('server_port') or '')
-        for _ in range(40):
+        for tick in range(40):
             time.sleep(1.5)
             waited += 1.5
+            if tick in (3, 7, 13, 19, 27, 35):
+                print('    … 等待 %s 监听业务端口（已等 %.0fs / 60s）' % (svc, waited), flush=True)
             if svc_state(svc) != 'active':
                 continue
             if main_inst:
@@ -2217,11 +2481,13 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     shown_key = key if key_src == 'auto' else masked_key
     kv('面板密钥 webapi_key', '%s  %s（必须与面板一致）' % (shown_key, key_note))
     kv('授权密钥 soga_key', '%s…（本工程不校验，可随意）' % soga_key[:8])
-    if cert.get('mode') and cert['mode'] != 'panel':
+    if cert.get('mode') and cert['mode'] not in ('panel', 'reality', 'none'):
         kv('证书', '%s / %s' % (cert.get('cert_file', '-'), cert.get('key_file', '-')))
+    elif stype == 'vless' and not cert.get('mode'):
+        kv('传输安全', 'VLESS REALITY / 无本地证书（由 XBoard 面板下发）')
     elif cert.get('mode') == 'panel':
-        kv('证书', '由面板下发（cert_mode=panel）')
-    kv('下一步', 'so-console status / probe 3 / doctor')
+        kv('证书', '由面板下发（soga.conf cert_mode 留空）')
+    kv('下一步', 'so-console status / probe 3 / doctor' + (' / reality show' if stype == 'vless' else ''))
     if key_src == 'auto':
         warn('面板密钥是本机随机生成的：要么把它填进面板的 webapi_key（与 soga_key 同一串），'
              '要么用 --webapi-key <面板给的串> 重跑一次')
@@ -2234,31 +2500,50 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
     return 0 if not failed else 1
 
 
-def ask_cert(stype, preset_mode=None, preset_domain=''):
-    """按协议问证书（TLS 协议必问；ss 不问；vless 默认面板 REALITY）。"""
+def ask_cert(stype, preset_mode=None, preset_domain='', allow_back=False):
+    """按协议问安全/证书模式（ss 不问；vless 默认 REALITY 免本地证书；其余 TLS 协议选 5 种方式）。"""
     if stype == 'ss':
         return None
-    head('证书（%s 需要 TLS）' % stype)
+    if stype == 'vless' and not preset_mode:
+        head('VLESS 安全传输模式')
+        kv('1', 'REALITY（推荐：私钥 / 公钥 / Short ID 在面板节点页配置，soco 自动拉取，本机无需证书）')
+        kv('2', 'TLS 证书（非 REALITY 场景：面板下发 / 本机自签 / 已有证书 / ACME）')
+        kv('3', '无 TLS / 明文（前端已有反代或内网转发）')
+        vpick = ask('选择 VLESS 传输模式', default='1', valid=r'[1-3]',
+                    allow_back=allow_back, allow_zero_cancel=True,
+                    hint='请输入 1（REALITY）、2（TLS 证书）或 3（无 TLS）')
+        if vpick == '1':
+            ok('VLESS REALITY：私钥 / 公钥 / Short ID 由 XBoard 面板自动下发，soga.conf 证书项留空')
+            return None
+        if vpick == '3':
+            ok('VLESS 明文模式：本机不配置证书')
+            return None
+
+    head('证书配置（%s）' % stype)
     for k in sorted(CERT_MODES):
         kv(k, CERT_MODES[k][1])
     default = '1' if stype in ('vless', 'vmess') else '2'
-    pick = preset_mode or ask('证书方式', default=default, valid=r'[1-5]')
+    pick = preset_mode or ask('证书方式', default=default, valid=r'[1-5]',
+                              allow_back=allow_back, allow_zero_cancel=True,
+                              hint='请输入 1–5 之间的编号（b 返回上一步，0/q 取消）')
     mode = CERT_MODES[pick][0]
     cert = {'mode': mode, 'domain': preset_domain, 'cert_file': '', 'key_file': '',
             'dns_provider': ''}
     if mode == 'panel':
         if not cert['domain']:
-            raw_d = ask('域名（面板证书用的 SNI，可回车跳过）', allow_empty=True)
+            raw_d = ask('域名（面板证书用的 SNI，可回车跳过）', allow_empty=True,
+                        allow_back=allow_back, empty_label='回车=跳过')
             if raw_d:
                 dn, derr = normalize_domain(raw_d)
                 cert['domain'] = dn if not derr else clean_input(raw_d)
-        ok('证书由面板下发，节点侧不写 cert_file')
+        ok('证书由面板下发，节点侧不写 cert_file / cert_mode')
         return cert
     if cert['domain']:
         dn, derr = normalize_domain(cert['domain'])
         cert['domain'] = dn if not derr else clean_input(cert['domain'])
     while not cert['domain']:
-        raw_d = ask('证书域名（SNI，如 node.example.com）')
+        raw_d = ask('证书域名（SNI，如 node.example.com）', allow_back=allow_back,
+                    hint='请输入有效域名，例如 node.example.com')
         dn, derr = normalize_domain(raw_d)
         if derr:
             warn(derr)
@@ -2271,6 +2556,7 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
     elif mode == 'file':
         while True:
             raw_cin = ask('证书文件或目录（支持只填目录，如 /etc/ssl/certs/）',
+                          allow_back=allow_back,
                           hint='支持目录或文件路径，自动去除首尾空格与引号')
             cin = normalize_path(raw_cin)
             if not cin:
@@ -2292,6 +2578,7 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
             # 输入了具体证书文件：尝试在同目录找默认私钥，减少输入
             _cf_g, kf_guess, _e = _cert_dir_scan(cp.parent, domain=cert['domain'] or cp.stem)
             raw_kin = ask('私钥文件路径（或私钥目录）', default=kf_guess or None,
+                          allow_back=allow_back,
                           hint='绝对路径或目录，例如 /etc/ssl/privkey.pem')
             kin = normalize_path(raw_kin)
             cf, kf, cerr = resolve_cert_files(cin, kin, domain=cert['domain'])
@@ -2307,48 +2594,150 @@ def ask_cert(stype, preset_mode=None, preset_domain=''):
     elif mode == 'dns':
         cert['dns_provider'] = ask('DNS 提供商（如 cloudflare / aliyun / dnspod）',
                                     valid=r'[a-z0-9_-]{3,}',
-                                    transform=lambda s: clean_input(s).lower())
+                                    allow_back=allow_back,
+                                    transform=lambda s: clean_input(s).lower(),
+                                    hint='请输入小写 DNS 提供商标识，如 cloudflare / aliyun / dnspod')
         cert['cert_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'cert.pem')
         cert['key_file'] = str(Path(cfg_load()['bin_dir']) / 'cert' / 'key.pem')
         warn('DNS-01 的 API 凭证放在环境变量里（soga 读取），不会写进配置文件')
     return cert
 
 
-def wizard_target(ctx):
-    """交互式收集：节点 ID / 协议 / 面板地址 / 面板通信密钥（+ TLS 协议再问证书）。"""
-    head('安装向导  面板上的四项')
-    while True:
-        raw_nid = ask('节点 ID')
-        node_id, nerr = normalize_node_id(raw_nid)
-        if nerr:
-            warn(nerr)
-            continue
-        break
-    say('  协议：')
-    for k in sorted(PROTOS):
-        kv('  %s' % k, PROTOS[k][1])
-    pick = ask('选择', default='1', valid=r'[1-6]')
-    stype = PROTOS[pick][0]
-    while True:
-        raw_url = ask('面板地址（支持直接填域名，自动补全 https://）')
-        url, uerr = normalize_url(raw_url)
-        if uerr:
-            warn(uerr)
-            continue
-        if url != raw_url.strip():
-            ok('已规范化面板地址：%s' % url)
-        break
-    say('  webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）')
-    key = ask('面板密钥 webapi_key', valid=r'\S{6,}', allow_empty=True,
-              transform=normalize_key,
-              hint='粘贴面板里的那串（至少 6 位，自动去空格/换行）；直接回车 = 本机随机生成')
-    cert = ask_cert(stype)
-    say('')
-    kv('固定：type', '%s / api=%s' % (FIXED['type'], FIXED['api']))
-    kv('固定：间隔', 'pull/push %ss' % FIXED['check_interval'])
-    kv('固定：日志', 'log_level=%s（默认可读本地人数；极省磁盘可加 --log-level error）' % FIXED['log_level'])
-    kv('固定：soga_key', '随机生成（本工程不校验授权）')
-    kv('固定：闸门', 'hosts + 本地 sink(38443) + nft dnat')
+def _proto_num_of(stype):
+    for k, (code, _desc) in PROTOS.items():
+        if code == (stype or '').lower():
+            return k
+    return '1'
+
+
+def wizard_target(ctx, existing_conf=None, confirm_before_deploy=True):
+    """交互式向导（支持已有配置预填默认、每步 b 返回上一步、q/0 取消、部署前二次确认）。"""
+    old = {}
+    cp = Path(existing_conf) if existing_conf else None
+    if cp and cp.is_file():
+        old = parse_conf(cp)
+
+    head('安装向导  面板上的四项（任意步骤可输 b 返回上一步 / q 取消）')
+    if old.get('node_id') or old.get('webapi_url'):
+        ok('检测到已有配置（%s），直接回车可沿用对应默认值' % cp)
+
+    node_id = old.get('node_id') or ''
+    stype = old.get('server_type') or ''
+    url = old.get('webapi_url') or ''
+    old_key = old.get('webapi_key') or ''
+    key = ''
+    key_mode = 'reuse' if old_key else ''
+    cert = None
+    step_idx = 0
+
+    while step_idx <= 5:
+        try:
+            if step_idx == 0:
+                while True:
+                    raw_nid = ask('节点 ID', default=node_id or None,
+                                  allow_zero_cancel=True, allow_back=False,
+                                  hint='请输入面板里该节点的正整数 ID（例如 104）')
+                    nid, nerr = normalize_node_id(raw_nid)
+                    if nerr:
+                        warn(nerr)
+                        continue
+                    node_id = nid
+                    break
+                step_idx = 1
+
+            elif step_idx == 1:
+                say('  协议列表：')
+                for k in sorted(PROTOS):
+                    kv('  %s' % k, PROTOS[k][1])
+                dft_p = _proto_num_of(stype) if stype else '1'
+                pick = ask('选择协议编号', default=dft_p, valid=r'[1-6]',
+                           allow_back=True, allow_zero_cancel=True,
+                           hint='请输入 1–6 之间的编号（b 返回节点 ID，0/q 取消）')
+                stype = PROTOS[pick][0]
+                step_idx = 2
+
+            elif step_idx == 2:
+                while True:
+                    raw_url = ask('面板地址（支持直接填域名，自动补全 https://）',
+                                  default=url or None, allow_back=True,
+                                  hint='请输入有效的面板域名或地址，例如 https://panel.example.com')
+                    u_norm, uerr = normalize_url(raw_url)
+                    if uerr:
+                        warn(uerr)
+                        continue
+                    if u_norm != raw_url.strip():
+                        ok('已规范化面板地址：%s' % u_norm)
+                    url = u_norm
+                    break
+                step_idx = 3
+
+            elif step_idx == 3:
+                say('  说明：webapi_key = 面板节点详情里的「通信密钥」，必须与面板完全一致（不能随便填）')
+                if old_key:
+                    masked = (old_key[:6] + '…' + old_key[-4:]) if len(old_key) > 10 else (old_key[:4] + '…')
+                    raw_k = ask('面板通信密钥 webapi_key（当前 %s）' % masked,
+                                allow_empty=True, allow_back=True,
+                                empty_label='回车=沿用已有密钥',
+                                transform=normalize_key,
+                                valid=r'(?:auto|\S{6,})',
+                                hint='直接回车沿用已有密钥，或粘贴面板里的通信密钥（至少 6 位）；输入 auto 重新随机生成')
+                    if not raw_k:
+                        key, key_mode = '', 'reuse'
+                    elif raw_k.lower() == 'auto':
+                        key, key_mode = secrets.token_hex(16), 'auto'
+                    else:
+                        key, key_mode = raw_k, 'panel'
+                else:
+                    raw_k = ask('面板通信密钥 webapi_key（必填；确实要本机随机请输入 auto）',
+                                allow_empty=False, allow_back=True,
+                                transform=normalize_key,
+                                valid=r'(?:auto|\S{6,})',
+                                hint='请粘贴面板里的通信密钥（至少 6 位，自动去空格/换行）；如确实要随机生成请输入 auto')
+                    if raw_k.lower() == 'auto':
+                        key, key_mode = '', 'auto'
+                    else:
+                        key, key_mode = raw_k, 'panel'
+                step_idx = 4
+
+            elif step_idx == 4:
+                cert = ask_cert(stype, preset_domain=old.get('cert_domain', ''), allow_back=True)
+                step_idx = 5
+
+            elif step_idx == 5:
+                head('部署参数确认')
+                kv('节点 ID', node_id)
+                kv('协议', stype)
+                kv('面板地址', url)
+                if key_mode == 'reuse':
+                    masked = (old_key[:6] + '…' + old_key[-4:]) if len(old_key) > 10 else (old_key[:4] + '…')
+                    kv('面板密钥 webapi_key', '%s（沿用已有配置）' % masked)
+                elif key_mode == 'auto':
+                    kv('面板密钥 webapi_key', '本机随机生成（部署后需同步填到面板）')
+                else:
+                    masked = (key[:6] + '…' + key[-4:]) if len(key) > 10 else (key[:4] + '…')
+                    kv('面板密钥 webapi_key', '%s（已填入）' % masked)
+                if stype == 'ss':
+                    kv('传输安全', 'Shadowsocks 2022（无证书）')
+                elif stype == 'vless' and not cert:
+                    kv('传输安全', 'VLESS REALITY / 无本地证书（由面板下发）')
+                elif cert:
+                    kv('证书方式', '%s %s' % (cert.get('mode', '-'), cert.get('domain') or ''))
+                kv('固定：type', '%s / api=%s' % (FIXED['type'], FIXED['api']))
+                kv('固定：间隔', 'pull/push %ss' % FIXED['check_interval'])
+                kv('固定：日志', 'log_level=%s（默认可读本地人数；极省磁盘可加 --log-level error）' % FIXED['log_level'])
+                kv('固定：soga_key', '自动生成或沿用（本工程不校验授权）')
+                kv('固定：闸门', 'hosts + 本地 sink(38443) + nft dnat')
+                if not confirm_before_deploy:
+                    break
+                if confirm('确认以上配置并开始部署？', default='y', allow_back=True):
+                    break
+                raise Cancelled()
+
+        except GoBack:
+            if step_idx == 5 and stype == 'ss':
+                step_idx = 3
+            else:
+                step_idx = max(0, step_idx - 1)
     return node_id, stype, url, key, cert
 
 
@@ -2384,7 +2773,9 @@ def cmd_install(c, a):
             bad(cerr)
             return 2
     else:
-        node_id, stype, url, wizard_key, cert = wizard_target(c)
+        raw_name_pre = clean_input(getattr(a, 'name', None) or 'main') or 'main'
+        pre_conf = Path(c['conf']) if raw_name_pre.lower() == 'main' else Path(c['inst_dir']) / ('%s.conf' % raw_name_pre)
+        node_id, stype, url, wizard_key, cert = wizard_target(c, existing_conf=pre_conf if pre_conf.is_file() else None)
     raw_name = clean_input(getattr(a, 'name', None) or 'main') or 'main'
     main_stem = Path(c['conf']).stem
     if raw_name.lower() == 'main':
@@ -2618,19 +3009,30 @@ def cmd_probe(c, a):
     }
     head('真实握手  %s' % ' '.join(cmd[2:]))
     t0 = time.time()
-    rc, s = sh(cmd, timeout=7200, env=probe_env)
     total_ok = total_n = None
-    for ln in s.splitlines():
-        ln = ln.strip()
-        if ln.startswith('TOTAL'):
-            m = re.search(r'ok=(\d+)/(\d+)', ln)
+    seen_fail = False
+
+    def _on_probe_line(ln):
+        nonlocal total_ok, total_n, seen_fail
+        s_ln = ln.strip()
+        if not s_ln:
+            return
+        if s_ln.startswith('TOTAL'):
+            m = re.search(r'ok=(\d+)/(\d+)', s_ln)
             if m:
                 total_ok, total_n = int(m.group(1)), int(m.group(2))
-                (ok if total_ok == total_n else bad)(ln)
-        elif ln.startswith('users='):
-            kv('抓取', ln[:120])
-        elif ln.startswith('FAIL') or ' FAIL ' in ln:
-            bad(ln[:140])
+                (ok if total_ok == total_n else bad)(s_ln)
+            else:
+                say('  ' + s_ln)
+        elif s_ln.startswith('users='):
+            kv('抓取', s_ln[:120])
+        elif s_ln.startswith('FAIL') or ' FAIL ' in s_ln or s_ln.endswith(' FAIL'):
+            seen_fail = True
+            bad(s_ln[:140])
+        elif s_ln.startswith('idx='):
+            print('  ' + s_ln[:140], flush=True)
+
+    rc, s = sh_stream(cmd, timeout=7200, env=probe_env, on_line=_on_probe_line)
     if rc != 0:
         # 探针自己崩了（比如索引非法 / 面板拉不到用户）时，别只留一个「退出码 1」
         tail = [ln for ln in s.splitlines() if ln.strip() and not ln.startswith('TOTAL')]
@@ -2638,7 +3040,7 @@ def cmd_probe(c, a):
             bad('探针没有产出任何结果，尾部输出：')
             for ln in tail[-4:]:
                 print('    ' + ln[:140])
-        elif tail:
+        elif tail and not seen_fail:
             warn('探针尾部输出：')
             for ln in tail[-3:]:
                 print('    ' + ln[:140])
@@ -3113,11 +3515,13 @@ def cmd_routes(c, a):
             else:
                 while True:
                     if cur_uid:
-                        prompt_lbl = '流媒体 UUID（当前 %s…，直接回车沿用）' % cur_uid[:8]
-                        raw_u = ask(prompt_lbl, allow_empty=True)
+                        prompt_lbl = '流媒体 UUID（当前 %s…）' % cur_uid[:8]
+                        raw_u = ask(prompt_lbl, allow_empty=True, empty_label='回车=沿用当前 UUID',
+                                    hint='直接回车沿用当前 UUID，或粘贴新的流媒体 UUID（至少 4 位，不含引号）')
                         cand = raw_u or cur_uid
                     else:
-                        cand = ask('请输入您的流媒体 UUID')
+                        cand = ask('请输入您的流媒体 UUID',
+                                   hint='粘贴您的流媒体解锁 UUID（至少 4 位，不含空白与引号）')
                     user_uuid, uerr = validate_routes_uuid(cand)
                     if uerr:
                         warn(uerr)
@@ -3144,7 +3548,8 @@ def cmd_routes(c, a):
             if cur_uid:
                 kv('当前 UUID', cur_uid[:8] + '…')
             while True:
-                raw_u = ask('请输入新的流媒体 UUID')
+                raw_u = ask('请输入新的流媒体 UUID',
+                            hint='粘贴新的流媒体解锁 UUID（至少 4 位，不含空白与引号）')
                 user_uuid, uerr = validate_routes_uuid(raw_u)
                 if uerr:
                     warn(uerr)
@@ -3304,7 +3709,7 @@ def cmd_inst(c, a):
             if not sys.stdin.isatty():
                 bad('非交互模式必须给 --node-id 与 --url（或去掉参数走交互向导）')
                 return 2
-            node_id, stype, url, wkey, cert = wizard_target(c)
+            node_id, stype, url, wkey, cert = wizard_target(c, existing_conf=None)
         lk = deploy_lock()
         if lk is None:
             bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
@@ -3340,7 +3745,8 @@ def cmd_inst(c, a):
                 bad('非交互模式必须给实例名：so-console inst %s <名字>' % act)
                 return 2
             name = ask('实例名', valid=r'[a-z0-9_]{2,16}',
-                       transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower())
+                       transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
+                       hint='小写字母/数字/_，2–16 位（例如 jp1）')
         main_stem = Path(c['conf']).stem
         name, name_err = normalize_inst_name(name, main_stem=main_stem)
         if name_err:
@@ -3518,7 +3924,9 @@ def cmd_rollback(c, a):
             return 2
         rows = [[i + 1, p.name, '%d KB' % (p.stat().st_size // 1024)] for i, p in enumerate(cands)]
         table(rows, ['#', '备份', '大小'])
-        sel = ask('选择 #（回车取消）', allow_empty=True, valid=r'\d*')
+        sel = ask('选择备份编号 #（1–%d）' % len(cands), allow_empty=True,
+                  empty_label='回车=取消', allow_zero_cancel=True, valid=r'\d*',
+                  hint='请输入列表中的编号 1–%d，或直接回车取消' % len(cands))
         if not sel:
             return 0
         n = int(sel)
@@ -4064,10 +4472,48 @@ def cmd_conf(c, a):
     return 1 if missing else 0
 
 
+def cmd_reality(c, a):
+    """VLESS REALITY 参数工具：查看面板下发参数（show）或一键生成 X25519 私钥/公钥/Short ID（gen）。"""
+    act = (getattr(a, 'action', None) or 'show').lower()
+    if act == 'gen':
+        head('VLESS REALITY 密钥对与 Short ID 生成')
+        priv, pub, sid, tool = generate_reality_keypair(c)
+        kv('私钥 (Private key)', priv)
+        kv('公钥 (Public key)', pub)
+        kv('Short ID', sid)
+        kv('生成方式', tool)
+        say('')
+        ok('请将上面三项直接复制粘贴到 XBoard 面板的 VLESS 节点编辑页保存即可')
+        say('  说明：官方 soga 2.18.1 / soco 启动时会自动向面板拉取这些 REALITY 参数，')
+        say('        /etc/soga/soga.conf 中没有私钥/公钥/Short ID 字段，无需也不应手写到配置文件。')
+        return 0
+
+    head('VLESS REALITY 面板下发参数核验')
+    raw_p = normalize_path(getattr(a, 'path', None) or '')
+    conf_path = Path(raw_p or c['conf'])
+    if not conf_path.is_file():
+        bad('配置文件不存在：%s（先执行 so-console install，或用 so-console reality gen 生成新密钥）' % conf_path)
+        return 1
+    stype = key_of(conf_path, 'server_type', '')
+    kv('配置文件', str(conf_path))
+    kv('节点 ID / 协议', '%s / %s' % (key_of(conf_path, 'node_id', '-'), stype or '-'))
+    pc = panel_config(conf_path)
+    if not pc:
+        bad('拉取面板 /UniProxy/config 失败（查 webapi_url / webapi_key / node_id / 网络）')
+        return 1
+    kv('面板监听端口', str(pc.get('server_port') or '-'))
+    if (stype or '').lower() != 'vless':
+        warn('当前节点协议是 %s（不是 vless）；以下为面板返回的 tls 字段' % (stype or '-'))
+        kv('tls', str(pc.get('tls', '-')))
+        return 0
+    print_panel_reality_summary(pc, stype='vless')
+    return 0
+
+
 # ══════════════════════════════════════════════════════════════ menu
 MENU = [
     ('deploy', [
-        ('1', 'install', '部署 / 修复本机节点（向导：ID / 协议 / 面板 / 证书）'),
+        ('1', 'install', '部署 / 修复本机节点（向导：ID / 协议 / 面板 / 安全模式）'),
         ('2', 'inst', '多机场：部署 / 查看 / 启停 / 删除实例'),
     ]),
     ('运维', [
@@ -4077,7 +4523,7 @@ MENU = [
         ('6', 'users', '本地 vs 面板用户数'),
     ]),
     ('验证', [
-        ('7', 'probe', '真实握手（3 / N / all）'),
+        ('7', 'probe', '真实握手（3 / N / all，实时输出）'),
         ('8', 'gate', '600 秒闸门自检'),
         ('9', 'doctor', '全量自检'),
         ('10', 'verify', '指纹 / 适配层 / 单元'),
@@ -4088,26 +4534,14 @@ MENU = [
         ('13', 'rollback', '从备份回滚'),
         ('14', 'paths', '真实路径'),
         ('15', 'conf', '配置一致性（对比原版 soga 模板）'),
+        ('16', 'reality', 'VLESS REALITY 工具（查看面板下发参数 / 生成私钥·公钥·Short ID）'),
     ]),
     ('卸载', [
-        ('16', 'uninstall', '卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）'),
+        ('17', 'uninstall', '卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）'),
     ]),
 ]
 
 MENU_BY_NUM = {num: cmd_name for _, items in MENU for num, cmd_name, _ in items}
-
-# 菜单里带子参数的命令：在菜单里直接敲编号/命令后按回车时，先问一行快捷参数，回车直接展开交互子菜单
-NEEDS_ARG = {
-    'inst':      'inst 参数（如 list / new / restart jp1，直接回车打开子菜单）: ',
-    'service':   'service 参数（如 start / stop / restart / status，直接回车打开子菜单）: ',
-    'logs':      'logs 参数（如 50 / soco-watchdog 40，直接回车打开子菜单）: ',
-    'probe':     'probe 参数（如 3 / 10 / all，直接回车打开子菜单）: ',
-    'routes':    'routes 参数（如 setup / uuid / status / show / validate / disable，直接回车打开子菜单）: ',
-    'backup':    'backup 参数（如 --keep 5，直接回车打开子菜单）: ',
-    'rollback':  'rollback 备份文件路径（直接回车打开子菜单选择）: ',
-    'conf':      'conf 参数（如 check / show / keys / get webapi_key，直接回车打开子菜单）: ',
-    'uninstall': 'uninstall 参数（如 --purge，直接回车打开子菜单）: ',
-}
 
 
 def flush_stdin():
@@ -4153,7 +4587,7 @@ def parse_menu_input(raw):
 def ask_submenu(title, items, default='0'):
     """通用编号子菜单：items=[(num, key, desc), ...]。
 
-    支持输入编号或 key 名称；输入 0 / q / b / back / Ctrl+C 均返回 None（回到主菜单）。
+    使用独立换行提示行 + clean_input 清洗方向键/不可见字符；输入 0 / q / b / back / Ctrl+C 返回 None。
     """
     head(title)
     by_num = {}
@@ -4165,14 +4599,11 @@ def ask_submenu(title, items, default='0'):
     kv('0', '返回主菜单（也可输入 q / b）')
     flush_stdin()
     while True:
-        tail = ' [%s]' % default if default is not None else ''
+        tail = ' [默认: %s]' % default if default is not None else ''
+        header = '  %s 请选择编号%s %s' % (col(B, '▸'), col(D, tail), col(D, '（0 / q / b 返回主菜单）'))
         try:
-            raw = input('  选择%s: ' % col(D, tail)).strip()
-        except EOFError:
-            print()
-            return None
-        except KeyboardInterrupt:
-            print()
+            raw = clean_input(_read_line(header), strip_quotes=False)
+        except Cancelled:
             return None
         if not raw and default is not None:
             raw = str(default)
@@ -4183,7 +4614,7 @@ def ask_submenu(title, items, default='0'):
             return by_num[raw]
         if low in by_key:
             return by_key[low]
-        warn('请输入列表中的编号（0–%d）' % len(items))
+        warn('请输入列表中的编号（0–%d），或输入 q 返回主菜单' % len(items))
 
 
 def _list_inst_names(c):
@@ -4258,8 +4689,9 @@ def submenu_logs(c):
         return ['soco-licence-sink', '80']
     if pick == 'redir':
         return ['soco-sink-redirect', '80']
-    u = ask('单元名（如 %s / soco@jp1）' % svc, default=svc, valid=r'[A-Za-z0-9@._-]+')
-    n = ask('查看行数', default='100', valid=r'\d+', hint='请输入正整数')
+    u = ask('单元名（如 %s / soco@jp1）' % svc, default=svc, valid=r'[A-Za-z0-9@._-]+',
+            hint='请输入 systemd 单元名，例如 soco 或 soco@jp1')
+    n = ask('查看行数', default='100', valid=r'[1-9]\d*', hint='请输入正整数（例如 100）')
     return [u, n]
 
 
@@ -4274,8 +4706,10 @@ def submenu_probe(_c):
         return None
     if pick in ('3', '10', 'all'):
         return [pick]
-    cnt = ask('抽检数量（正整数或 all）', default='3', valid=r'(?:[1-9]\d*|all)')
-    idx = ask('指定用户索引（逗号分隔，回车跳过）', valid=r'\d+(,\d+)*', allow_empty=True)
+    cnt = ask('抽检数量（正整数或 all）', default='3', valid=r'(?:[1-9]\d*|all)',
+              hint='请输入正整数或 all')
+    idx = ask('指定用户索引（逗号分隔，回车跳过）', valid=r'\d+(,\d+)*', allow_empty=True,
+              empty_label='回车=自动均匀抽样', hint='请输入逗号分隔的数字，例如 1,50,100')
     return [cnt, idx] if idx else [cnt]
 
 
@@ -4308,7 +4742,8 @@ def submenu_backup(_c):
         return ['--keep', '5']
     if pick == 'keep0':
         return ['--keep', '0']
-    n = ask('保留最近多少份（0 = 不清理）', default='3', valid=r'\d+')
+    n = ask('保留最近多少份（0 = 不清理）', default='3', valid=r'\d+',
+            hint='请输入非负整数（0 表示不清理旧备份）')
     return ['--keep', n]
 
 
@@ -4338,9 +4773,18 @@ def submenu_conf(_c):
     if not pick:
         return None
     if pick == 'get':
-        k = ask('键名（如 webapi_key / node_id / cert_file）', valid=r'[A-Za-z0-9_]+')
+        k = ask('键名（如 webapi_key / node_id / cert_file）', valid=r'[A-Za-z0-9_]+',
+                hint='请输入合法配置键名（字母/数字/_），例如 webapi_key')
         return ['get', k]
     return [pick]
+
+
+def submenu_reality(_c):
+    pick = ask_submenu('VLESS REALITY 工具（私钥 / 公钥 / Short ID 配在面板，节点自动拉取）', [
+        ('1', 'show', 'show  查看面板当前下发给本机的 REALITY 参数（dest / 公钥 / Short ID / flow）'),
+        ('2', 'gen',  'gen   一键生成新的 X25519 私钥 + 公钥 + Short ID（供粘贴到 XBoard 面板）'),
+    ], default='1')
+    return [pick] if pick else None
 
 
 def submenu_uninstall(c):
@@ -4362,8 +4806,19 @@ SUBMENU_HANDLERS = {
     'backup': submenu_backup,
     'rollback': submenu_rollback,
     'conf': submenu_conf,
+    'reality': submenu_reality,
     'uninstall': submenu_uninstall,
 }
+
+
+def _menu_status_line(c):
+    """快速构造主菜单顶部的简要状态行（纯本地读配置，Linux 下才查 systemctl）。"""
+    conf = Path(c.get('conf') or DEF['conf'])
+    nid = key_of(conf, 'node_id') if conf.is_file() else ''
+    st_type = key_of(conf, 'server_type') if conf.is_file() else ''
+    node_str = ('#%s (%s)' % (nid, st_type or '-')) if nid else '未配置'
+    svc_str = svc_state(c.get('service') or 'soco') if shutil.which('systemctl') else '-'
+    return '节点: %s   服务: %s' % (node_str, svc_str)
 
 
 def interactive(c):
@@ -4372,6 +4827,7 @@ def interactive(c):
         print(col(B, '╭' + '─' * 61))
         print(col(B, '│ so-console %s   %-12s %-22s' % (VERSION, c['arch'] or arch(),
                                                        time.strftime('%F %T'))))
+        print(col(D, '│ %s' % _menu_status_line(c)))
         print(col(B, '╰' + '─' * 61))
         for group, items in MENU:
             print('  ' + col(D, '── %s %s' % (group, '─' * (38 - len(group)))))
@@ -4380,10 +4836,11 @@ def interactive(c):
         print('    0 %s %s' % (col(B, 'quit'.ljust(9)), '退出控制台（支持 0 / q / exit / Ctrl+C）'))
         # 每次读取菜单选项前清掉终端残留按键，彻底杜绝耗时阶段误按 1 与下次 1 拼成 11 routes
         flush_stdin()
+        header = '\n  %s 请选择编号（1–%d）或直接输入命令 %s' % (
+            col(B, '▸'), len(MENU_BY_NUM), col(D, '（0 / q 退出，? 帮助）'))
         try:
-            sel = input('\n  so> ')
-        except (EOFError, KeyboardInterrupt):
-            print()
+            sel = _read_line(header, input_prefix='  so> ')
+        except Cancelled:
             ok('已退出 so-console（随时执行 so-console 重新进入）')
             return 0
         name, argv = parse_menu_input(sel)
@@ -4406,28 +4863,24 @@ def interactive(c):
                 warn('已返回主菜单')
                 continue
             argv = sub_argv
-        elif name in NEEDS_ARG and not argv:
-            try:
-                flush_stdin()
-                extra = input('  ' + NEEDS_ARG[name]).strip()
-            except EOFError:
-                print()
-                ok('已退出 so-console（随时执行 so-console 重新进入）')
-                return 0
-            except KeyboardInterrupt:
-                print()
-                warn('已取消，回到主菜单')
-                continue
-            if extra.lower() in ('0', 'q', 'b', 'back'):
-                warn('已返回主菜单')
-                continue
-            if extra:
-                argv = extra.split()
         try:
             dispatch(c, name, argv)
         except Cancelled:
             print()
             warn('已取消，回到主菜单')
+            continue
+        # 交互 TTY 下执行完命令后暂停，避免 25 行主菜单瞬间把刚输出的结果顶出屏幕
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            flush_stdin()
+            try:
+                nxt = clean_input(_read_line('\n  %s' % col(D, '按回车返回主菜单（输入 q / 0 退出）'),
+                                             input_prefix='  > ')).lower()
+            except Cancelled:
+                ok('已退出 so-console（随时执行 so-console 重新进入）')
+                return 0
+            if nxt in ('0', 'q', 'quit', 'exit'):
+                ok('已退出 so-console（随时执行 so-console 重新进入）')
+                return 0
 
 
 # ══════════════════════════════════════════════════════════════ cli
@@ -4516,6 +4969,10 @@ def build_parser():
                     choices=['check', 'show', 'keys', 'get'])
     pc.add_argument('path', nargs='?')
     pc.add_argument('key', nargs='?')       # conf get <键名>（screen 上按位置填到 path 也行）
+
+    preal = sub.add_parser('reality', add_help=False)
+    preal.add_argument('action', nargs='?', default='show', choices=['show', 'gen'])
+    preal.add_argument('path', nargs='?', help='可选配置文件路径（默认主配置）')
     return p
 
 
@@ -4523,9 +4980,10 @@ USAGE = """so-console %s · 一键部署与运维控制台
 
   交互：  so-console
   部署：  so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <面板的 webapi_key>
-  修复：  so-console install                 （无参数 = 向导，等同重装/修复）
+  修复：  so-console install                 （无参数 = 向导，自动预填已有配置，支持 b 返回 / q 取消）
   多机场：so-console inst new jp1 --node-id 13 --type vless --url https://panel2 --webapi-key <key>
   TLS 证书：--cert-mode panel|self|file|http|dns [--cert-domain D] [--cert-dir DIR | --cert-file F --cert-key K] [--dns-provider P]
+  REALITY：reality show（查看面板下发参数）| reality gen（生成 X25519 私钥/公钥/Short ID 贴入面板）
   日常：  status / service restart / logs / logs 50 / users
   验证：  probe 3 | probe all | gate | doctor | verify
   配置：  conf check（与原版 soga 模板比对）| conf show | conf keys | conf get <键名>
@@ -4537,6 +4995,7 @@ USAGE = """so-console %s · 一键部署与运维控制台
 
 谁填什么
   客户：节点 ID、协议、面板地址(webapi_url)、面板通信密钥(webapi_key，必须与面板一致)
+  VLESS REALITY：私钥/公钥/Short ID 配置在 XBoard 面板节点页，soco 自动拉取（soga.conf 无需填写）
   TLS 协议额外选：证书方式 panel|self|file|http|dns（file 支持直接填目录，如 /etc/ssl/certs/）
   自动：soga_key（授权密钥，本工程不校验）、纯 IPv6 NAT64、缺 nft/依赖库/sing-box-probe 自动补装、hosts/nft/单元/端口/验证
   固定：type=xboard api=webapi 间隔 60s；日志默认 log_level=info（默认可读本地人数；极省磁盘用 --log-level error）
@@ -4551,7 +5010,7 @@ CMDS = {
     'users': cmd_users, 'probe': cmd_probe, 'gate': cmd_gate, 'routes': cmd_routes,
     'inst': cmd_inst, 'logs': cmd_logs, 'backup': cmd_backup, 'rollback': cmd_rollback,
     'verify': cmd_verify, 'doctor': cmd_doctor, 'paths': cmd_paths, 'conf': cmd_conf,
-    'version': cmd_version, 'uninstall': cmd_uninstall,
+    'reality': cmd_reality, 'version': cmd_version, 'uninstall': cmd_uninstall,
 }
 
 

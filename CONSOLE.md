@@ -1,4 +1,4 @@
-# CONSOLE · `so-console` 命令参考（v2.3）
+# CONSOLE · `so-console` 命令参考（v2.4）
 
 单文件、无第三方依赖（`python3` ≥ 3.8），amd64 / arm64 同一份。
 两种用法等价：**交互控制台**（不带参数）与**直接命令**（适合脚本化）。安装后会自动建立 `/usr/local/bin/so-console` 全局命令。
@@ -14,7 +14,8 @@ so-console status             # 一条命令
 
 | 谁填 | 填什么 |
 |---|---|
-| **客户** | 节点 ID、协议、面板地址（`webapi_url`）、**面板通信密钥 `webapi_key`**（必须与面板一致，不能随机） |
+| **客户** | 节点 ID、协议、面板地址（`webapi_url`）、**面板通信密钥 `webapi_key`**（必须与面板一致；新装必填，重装回车沿用） |
+| **VLESS REALITY** | 私钥 / 公钥 / Short ID 在 **XBoard 面板节点页**配置，由 `soco` 启动自动拉取（`soga.conf` 无需填写）；可用 `so-console reality gen/show` 辅助生成或查看 |
 | **客户（TLS 协议时）** | 证书方式：`panel` / `self` / `file` / `http` / `dns`，见 [CONFIG.md](CONFIG.md) §3 |
 | **控制台自动** | `so**_key`（授权密钥，随机即可；本工程不校验）、目录、证书落盘、hosts、nft 规则、systemd 单元、端口探测、握手验证 |
 | **固定与默认** | `type=xboard` / `api=webapi` / `check_interval=60` / `submit_interval=60` / **默认 `log_level=info`（本地人数默认可读；极省磁盘可 `--log-level error`）** |
@@ -33,47 +34,58 @@ so-console install
 ```
 
 ```
-╭─ 安装向导  面板上的四项
-  节点 ID: 12
-  协议：
+╭─ 安装向导  面板上的四项（任意步骤可输 b 返回上一步 / q 取消）
+  ▸ 节点 ID（0/q 取消）
+  > 104
+  协议列表：
     1 · Shadowsocks 2022（无证书）
-    2 · VLESS（REALITY 由面板下发 / 或自备证书）
+    2 · VLESS（默认 REALITY 由面板下发，免本地证书 / 也支持 TLS）
     3 · VMess（TLS，需要证书）
     4 · Trojan（TLS，需要证书）
     5 · AnyTLS（TLS，需要证书）
     6 · Hysteria（TLS/QUIC，需要证书）
-  选择 [1]: 4
-  面板地址（支持直接填域名，自动补全 https://）: https://panel.example.com
-  webapi_key = 面板节点详情里那串「通信密钥」，必须与面板一致（不能随机）
-  面板密钥 webapi_key [回车=自动]: <面板给的通信密钥>
+  ▸ 选择协议编号 [默认: 1] （b 返回上一步，0/q 取消）
+  > 2
+  ▸ 面板地址（支持直接填域名，自动补全 https://） （b 返回上一步，q 取消）
+  > https://panel.example.com
+  说明：webapi_key = 面板节点详情里的「通信密钥」，必须与面板完全一致（不能随便填）
+  ▸ 面板通信密钥 webapi_key（必填；确实要本机随机请输入 auto） （b 返回上一步，q 取消）
+  > <面板给的通信密钥>
 
-╭─ 证书（trojan 需要 TLS）
-   1 · 由面板下发证书（xboard 节点里配的 cert_config / 上传内容）
-   2 · 本机自签（控制台自己生成 cert/key，最快能用）
-   3 · 已有证书文件或目录（支持只填目录自动识别 cert 与 key）
-   4 · ACME HTTP-01（需要域名 + 80 端口，so** 自己申请）
-   5 · ACME DNS-01（需要域名 + dns_provider）
-  证书方式 [2]: 2
-  证书域名（SNI，如 node.example.com）: node.example.com
+╭─ VLESS 安全传输模式
+  1 · REALITY（推荐：私钥 / 公钥 / Short ID 在面板节点页配置，soco 自动拉取，本机无需证书）
+  2 · TLS 证书（非 REALITY 场景：面板下发 / 本机自签 / 已有证书 / ACME）
+  3 · 无 TLS / 明文（前端已有反代或内网转发）
+  ▸ 选择 VLESS 传输模式 [默认: 1] （b 返回上一步，0/q 取消）
+  > 1
 
-  固定：type              · xboard / api=webapi
-  固定：间隔              · pull/push 60s
-  固定：日志              · log_level=info（默认可读本地人数；极省磁盘可加 --log-level error）
-  固定：so**_key          · 随机生成（本工程不校验授权）
-  固定：闸门              · hosts + 本地 sink(38443) + nft dnat
+╭─ 部署参数确认
+  节点 ID               · 104
+  协议                  · vless
+  面板地址              · https://panel.example.com
+  ...
+  ▸ 确认以上配置并开始部署？ [Y/n] （y 确认 / n 取消 / b 返回修改）
+  > y
 
 ── 部署 main
   架构                  · amd64
-  节点 ID               · 12
-  协议                  · trojan（TLS）
+  节点 ID               · 104
+  协议                  · vless
   ...
   [1/7] 环境预检           ········ PASS
   [2/7] 目录与二进制        ········ PASS  soco 81.9M
   [3/7] 写入配置（主控信息 + 证书）  PASS  原版模板结构 41 键, log_level=info
   [4/7] 授权 sink + hosts + nft  PASS  hosts +4
   [5/7] systemd 单元       ········ PASS  7 个单元 / daemon-reload / sink 38443 / nft dnat
-  [6/7] 启动与状态          ········ PASS  pid=12345 restarts=0 port=49989
+  [6/7] 启动与状态          ········ PASS  pid=12345 restarts=0 port=49999
   [7/7] 真实握手验证        ········ PASS  TOTAL ok=3/3
+```
+
+### 1.1b VLESS REALITY 密钥查看与生成（`reality`）
+
+```bash
+so-console reality show   # 拉取并展示面板下发给本机的 REALITY 参数（dest / 私钥状态 / 公钥 / Short ID / flow）
+so-console reality gen    # 一键生成标准 X25519 私钥 + 公钥 + 十六进制 Short ID（直接复制贴入 XBoard 面板）
 ```
 
 ### 1.2 一行命令（自动化 / 批量）
@@ -235,10 +247,11 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
 
 ```
 ╭─────────────────────────────────────────────────────────────
-│ so-console 2.3   amd64          2026-01-01 12:00:00
+│ so-console 2.4   amd64          2026-01-01 12:00:00
+│ 节点: #104 (vless)   服务: active
 ╰─────────────────────────────────────────────────────────────
   ── deploy ────────────────────────────
-   1 install   部署 / 修复本机节点（向导：ID / 协议 / 面板 / 证书）
+   1 install   部署 / 修复本机节点（向导：ID / 协议 / 面板 / 安全模式）
    2 inst      多机场：部署 / 查看 / 启停 / 删除实例
   ── 运维 ──────────────────────────────
    3 status    状态总览（服务 / 端口 / 人数 / 闸门 / 分流）
@@ -246,7 +259,7 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
    5 logs      日志（默认主服务最后 100 行）
    6 users     本地 vs 面板用户数
   ── 验证 ──────────────────────────────
-   7 probe     真实握手（3 / N / all）
+   7 probe     真实握手（3 / N / all，实时输出）
    8 gate      600 秒闸门自检
    9 doctor    全量自检
   10 verify    指纹 / 适配层 / 单元
@@ -256,16 +269,19 @@ so-console uninstall --yes --purge   # 非交互（脚本里必须显式给 --ye
   13 rollback  从备份回滚
   14 paths     真实路径
   15 conf      配置一致性（对比原版 soga 模板）
+  16 reality   VLESS REALITY 工具（查看面板下发参数 / 生成私钥·公钥·Short ID）
   ── 卸载 ──────────────────────────────
-  16 uninstall 卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）
+  17 uninstall 卸载本项目（停服务 + 删单元/目录/端口/hosts/nft，可保留配置）
     0 quit     退出控制台（支持 0 / q / exit / Ctrl+C）
 
+  ▸ 请选择编号（1–17）或直接输入命令 （0 / q 退出，? 帮助）
   so> 
 ```
 
-- 选编号进对应功能；带子参数的选项（`inst` / `service` / `logs` / `probe` / `routes` / `backup` / `rollback` / `conf` / `uninstall`）直接展开编号子菜单（子菜单内 `0/q/b/Ctrl+C` 返回主菜单）；
-- 也可以直接敲编号+参数或命令：`so> 4 restart`、`so> probe 3`、`so> inst log jp1`、`so> logs soco 40`；
-- `0` / `q` / `exit` / `Ctrl-C` 干净退出，不会留下半完成状态。
+- 所有输入提示统一先独立换行输出再读输入，兼容普通 SSH、WebSSH 与带独立输入框的终端；
+- 选编号进对应功能；带子参数的选项（`inst` / `service` / `logs` / `probe` / `routes` / `backup` / `rollback` / `conf` / `reality` / `uninstall`）直接展开编号子菜单（子菜单与向导内均支持 `b` 返回上一步、`0/q/Ctrl+C` 返回主菜单）；
+- 也可以直接敲编号+参数或命令：`so> 4 restart`、`so> probe 3`、`so> reality gen`、`so> inst log jp1`、`so> logs soco 40`；
+- 交互终端下每条命令执行完毕后按回车返回主菜单（输入 `q`/`0` 直接退出），避免菜单刷屏覆盖结果。
 
 ---
 

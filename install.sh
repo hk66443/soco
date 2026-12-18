@@ -621,7 +621,11 @@ fi
 
 say "== 进入控制台（菜单里选 1 install 开始安装，0/q/exit 退出）"
 # 清掉下载/同步期间误按进终端缓冲的字符，防止进入菜单后首条输入拼串（如 1 + 1 误触发 11 routes）
-if [ -t 0 ] && [ "$#" -eq 0 ]; then
+if [ "$#" -eq 0 ] && [ -t 0 ]; then
     python3 -c 'import sys,termios; termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)' 2>/dev/null || true
+elif [ "$#" -eq 0 ] && [ ! -t 0 ] && [ -r /dev/tty ]; then
+    # 兼容 `curl -fsSL .../install.sh | bash`（stdin 是管道）：显式把控制终端绑回 /dev/tty 以便交互
+    python3 -c 'import termios; f=open("/dev/tty","rb"); termios.tcflush(f.fileno(), termios.TCIFLUSH); f.close()' 2>/dev/null || true
+    exec "${DEST}/console/so-console" </dev/tty
 fi
 exec "${DEST}/console/so-console" "$@"

@@ -46,7 +46,7 @@ so-console paths
 | `so**_key` | 任意串 | **自动（随机）** | 授权密钥；本工程已解除授权检查，随便写 |
 | `check_interval` / `submit_interval` | `60` | **固定** | 拉取/回传间隔 |
 | `log_level` | `info` | **默认** | 默认 `info`，`status`/`users` 可直接查看本地用户数；需要极省磁盘时可 `--log-level error` |
-| `cert_mode` | `panel` / `file` / `http` / `dns`（`self` 由控制台落成 `file`） | TLS 协议才有 | 证书来源 |
+| `cert_mode` | `http` / `dns`（`panel` / `file` / `self` / REALITY 留空，与官方二进制一致） | 自动 ACME 证书才有 | 证书自动申请方式 |
 | `cert_domain` | `node.example.com` | TLS 协议才有 | 证书域名 / SNI |
 | `cert_file` / `key_file` | `/usr/local/soco/cert/cert.pem` | TLS 协议才有 | 证书与私钥路径 |
 | `dns_provider` | `cloudflare` / `aliyun` / `dnspod` | 仅 `cert_mode=dns` | DNS-01 提供商（API 凭证走环境变量） |
@@ -83,9 +83,9 @@ so-console paths
 
 | 模式 | 谁来出证书 | 需要准备什么 | 控制台怎么写 |
 |---|---|---|---|
-| **`panel`** | 面板（节点里配置的证书：上传内容或面板侧申请） | 面板节点里把证书配好 | 只写 `cert_mode=panel` + `cert_domain`，节点侧不写路径 |
-| **`self`** | 本机自签（控制台用 openssl 生成，10 年） | 域名（可留空用 localhost） | 生成 `/usr/local/soco/cert/{cert.pem,key.pem}`，落成 `cert_mode=file` + 路径。**客户端需允许跳过校验** |
-| **`file`** | 你已有的证书 | 证书文件与私钥路径，或**直接填证书所在目录**（如 `/etc/ssl/certs/`） | 自动按域名/常见名识别 `.crt/.pem` 与 `.key`，写 `cert_mode=file`、`cert_file`、`key_file`、`cert_domain` |
+| **`panel`** | 面板（节点里配置的证书：上传内容或面板侧申请） | 面板节点里把证书配好 | `cert_mode=` 留空（可选写 `cert_domain`），节点侧不写路径 |
+| **`self`** | 本机自签（控制台用 openssl 生成，10 年） | 域名（可留空用 localhost） | 生成 `/usr/local/soco/cert/{cert.pem,key.pem}`，写 `cert_file`/`key_file` 且 `cert_mode=` 留空。**客户端需允许跳过校验** |
+| **`file`** | 你已有的证书 | 证书文件与私钥路径，或**直接填证书所在目录**（如 `/etc/ssl/certs/`） | 自动按域名/常见名识别 `.crt/.pem` 与 `.key`，写 `cert_file`、`key_file`、`cert_domain`（`cert_mode=` 留空） |
 | **`http`** | 程序自己做 ACME HTTP-01 | 域名解析到本机、**80 端口公网可达** | 写 `cert_mode=http`、`cert_domain`；证书落到 `cert_file/key_file` |
 | **`dns`** | 程序自己做 ACME DNS-01 | 域名 + `dns_provider` + 该商的 API 凭证（环境变量） | 写 `cert_mode=dns`、`cert_domain`、`dns_provider` |
 
@@ -94,7 +94,7 @@ so-console paths
 | 协议 | 需要证书？ | 说明 |
 |---|---|---|
 | `ss`（Shadowsocks 2022） | 不需要 | 不给 `--cert-mode` 即可 |
-| `vless` | 通常不需要文件 | REALITY 的 `public_key / short_id / server_name` 由**面板下发**；要用 TLS 证书则按上表选一种 |
+| `vless` | **REALITY 无需本地证书** | REALITY 的 **私钥 (Private key) / 公钥 (Public key) / Short ID / 伪装站点 (dest)** 配置在 **XBoard 面板节点页**，由 `soco` 启动时从 `/UniProxy/config` 自动拉取；`so**.conf` 本身没有这些字段，证书项全部留空即可（可用 `so-console reality gen` 生成后贴入面板，`so-console reality show` 核验）。仅非 REALITY 的 VLESS + TLS 才需要选证书 |
 | `vmess` / `trojan` / `anytls` / `hysteria` | **需要** | 必须选一种 `cert_mode`；没域名先 `self` 跑通，再换 `http`/`dns` |
 
 > 本工程使用的 `v2.18.1` 二进制里存在 `anytls_fallback_addr` / `anytls_fallback_port` 键，即**支持 anytls**；

@@ -8,7 +8,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parent / 'public' / 'console' / 'so-console'
+_HERE = Path(__file__).resolve().parent
+SRC = next((p for p in (_HERE / 'public' / 'console' / 'so-console',
+                        _HERE.parent / 'console' / 'so-console') if p.is_file()),
+           _HERE.parent / 'console' / 'so-console')
 spec = importlib.util.spec_from_loader('socon', importlib.machinery.SourceFileLoader('socon', str(SRC)))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -101,9 +104,9 @@ check('新生成配置的键顺序 == 原版模板', k1 == tkeys)
 check('原版模板 41 个键全在', len(k1) == 41, '实际 %d' % len(k1))
 
 body1 = p1.read_text(encoding='utf-8')
-check('值已填入 node_id', 'node_id=AMD_NODE_ID' in body1)
+check('值已填入 node_id', 'node_id=341' in body1)
 check('webapi_key 保持面板值', 'webapi_key=PANELKEY1234' in body1)
-check('log_level=error（固定项）', 'log_level=error' in body1)
+check('log_level=info（默认项）', 'log_level=info' in body1)
 check('forbidden_bit_torrent 按原版写 true', 'forbidden_bit_torrent=true' in body1)
 check('cert_key_length 按原版 ec-256', 'cert_key_length=ec-256' in body1)
 
@@ -137,9 +140,9 @@ check('merge 保留 redis_ip_limit_addr', k2.get('redis_ip_limit_addr') == '127.
 check('merge 保留 user_conn_limit=5', k2.get('user_conn_limit') == '5')
 check('merge 保留 proxy_protocol=true', k2.get('proxy_protocol') == 'true')
 check('merge 保留模板外自定义键', k2.get('my_custom_key') == 'keepme')
-check('merge 更新 node_id=ARM_NODE_ID', k2.get('node_id') == '644')
+check('merge 更新 node_id=644', k2.get('node_id') == '644')
 check('merge 更新 server_type=vless', k2.get('server_type') == 'vless')
-check('merge 固定项 log_level 回到 error', k2.get('log_level') == 'error')
+check('merge 固定项 log_level 回到 info', k2.get('log_level') == 'info')
 check('merge 后键集合仍含原版全部键', set(tkeys) <= set(k2))
 check('merge 后没有重复键行',
       len([l for l in p2.read_text(encoding='utf-8').splitlines()
@@ -169,8 +172,9 @@ m.write_conf(p4, '9', 'trojan', 'https://p.example.com', 'K', 'S',
              cert={'mode': 'file', 'domain': 'node.example.com',
                    'cert_file': '/etc/ssl/fullchain.pem', 'key_file': '/etc/ssl/privkey.pem'})
 k4 = m.parse_conf(p4)
-check('cert_mode=file 写入', k4.get('cert_mode') == 'file')
-check('cert_file 写入', k4.get('cert_file') == '/etc/ssl/fullchain.pem')
+check('file 模式写 cert_file/key_file 且 cert_mode 留空（对齐官方 soga）',
+      k4.get('cert_mode') == '' and k4.get('cert_file') == '/etc/ssl/fullchain.pem'
+      and k4.get('key_file') == '/etc/ssl/privkey.pem')
 p5 = tmp / 'tls2' / 'soga.conf'
 m.write_conf(p5, '9', 'anytls', 'https://p.example.com', 'K', 'S',
              cert={'mode': 'dns', 'domain': 'n.example.com', 'dns_provider': 'cloudflare'})
@@ -181,8 +185,8 @@ p6 = tmp / 'tls3' / 'soga.conf'
 m.write_conf(p6, '9', 'vless', 'https://p.example.com', 'K', 'S',
              cert={'mode': 'panel', 'domain': 'r.example.com'})
 k6 = m.parse_conf(p6)
-check('cert_mode=panel 不写文件路径',
-      k6.get('cert_mode') == 'panel' and k6.get('cert_file') == '' and k6.get('key_file') == '')
+check('panel 模式 cert_mode 留空且不写文件路径（对齐官方 soga）',
+      k6.get('cert_mode') == '' and k6.get('cert_file') == '' and k6.get('key_file') == '')
 
 # ---- 6) 与原版模板的逐行 diff（只允许值不同，不允许行结构不同）
 import difflib

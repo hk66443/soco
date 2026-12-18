@@ -44,8 +44,8 @@ if [ "$YES" -ne 1 ]; then
     else
         echo "将保留：/etc/soga 配置（--purge 才删）"
     fi
-    printf '确认卸载？输入 yes: '
-    read -r ans
+    echo "▸ 确认卸载？请输入 yes 确认（直接回车或其它输入取消）："
+    read -r ans || ans=""
     [ "$ans" = "yes" ] || { echo "已取消"; exit 0; }
 fi
 

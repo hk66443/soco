@@ -288,7 +288,8 @@ cmd_uninstall() {
         warn "并清掉 /etc/hosts 里本项目的 4 条授权域名与 nft 里本项目的链；/etc/soga 配置保留。"
     fi
     if [[ "$yes" -ne 1 ]]; then
-        read -r -p "确认卸载？输入 yes: " a
+        msg "▸ 确认卸载？请输入 yes 确认（直接回车或其它输入取消）："
+        read -r a || a=""
         [[ "$a" == "yes" ]] || { warn "已取消"; return; }
     fi
     acquire_lock
