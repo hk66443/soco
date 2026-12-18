@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""so-console · 一键部署与运维控制台（amd64 / arm64 通用）  v2.4
+"""soco · 一键部署与多机场运维控制台（amd64 / arm64 通用）  v3.0
 
 设计原则
+  · 统一全局命令 `soco`：不带参数进入交互菜单，带参数直接执行（如 `soco help` / `soco status` / `soco inst` / `soco restart`）；
+    同时保留 `so-console` 与 `soga` 向下兼容别名。
   · 客户只填四项：节点 ID、协议、面板地址、面板通信密钥；其余（端口/间隔/日志/单元/证书/闸门）自动处理。
   · VLESS + REALITY 的私钥 / 公钥 / Short ID 由 XBoard 面板配置并自动下发（soga.conf 无需填写），
-    部署时自动拉取核验面板 REALITY 参数，另提供 `reality gen/show` 辅助生成与查看。
+    部署时自动拉取核验面板 REALITY 参数，另提供 `soco reality gen/show` 辅助生成与查看。
   · **配置文件结构与原版 soga 2.18.1 模板逐行一致**（字段、顺序、注释分节全同）；
     install 是「合并写入」：客户在原版上已开的 dy_limit / redis_ip_limit / proxy_protocol
-    等取值会保留，模板外的自定义键原样带走，不会被重装清掉。`conf check` 可审计差异。
+    等取值会保留，模板外的自定义键原样带走，不会被重装清掉。`soco conf check` 可审计差异。
   · 日志默认 info（默认可直接查看本地用户数；需要极省磁盘时可用 --log-level error）。
   · 证书 file 模式支持直接填证书目录（自动按域名/常见文件名匹配 cert 与 key）。
   · 环境预检缺 nft / openssl / ss / libsoco 依赖库 或 缺 sing-box-probe 时自动补装；纯 IPv6 环境自动配置 NAT64/DNS64。
   · 流媒体分流已内置集成（11 routes 一键选地区 + 填 UUID + 自动补齐 geoip/geosite + 重启生效，amd64/arm64 通用）。
+  · 多机场管理（2 inst / `soco inst`）支持完整增删改查（list/status/new/edit/rename/users/probe/remove）。
   · 交互提示全部采用独立换行行 + 强制 flush，兼容普通 SSH、WebSSH 与带独立输入框的终端；向导全程支持 b 返回上一步 / q 取消。
   · install 幂等：重复执行 = 修复。
 
 两种用法
-  so-console                     交互控制台
-  so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <密钥>
+  soco                           进入交互控制台
+  soco help                      查看全部快捷命令
+  soco install --node-id 12 --type ss --url https://panel.example.com --webapi-key <密钥>
 """
 import argparse
 import base64
@@ -37,7 +41,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = '2.4'
+VERSION = '3.0'
 SINGBOX_VER = os.environ.get('SO_SINGBOX_VER', 'v1.14.9')
 ROUTES_BASE = (os.environ.get('SO_ROUTES_BASE') or 'https://config.nfdns.xyz').rstrip('/')
 ROUTES_STATE = Path(os.environ.get('SO_ROUTES_STATE', '/etc/so/routes-stream.json'))
@@ -186,9 +190,83 @@ def bad(msg):
 def step(i, n, name, state='', note=''):
     if state == 'run' and not ANSI:      # non-tty: only print the result line
         return
-    tag = {'run': col(Y, '…'), 'ok': col(G, 'PASS'), 'fail': col(R, 'FAIL'),
-           'skip': col(D, 'SKIP')}.get(state, '')
-    print('  [%d/%d] %s %s %s %s' % (i, n, _pad(name, 26), col(D, '·' * 8), tag, note))
+    tag = {'run': col(Y, '进行中…'), 'ok': col(G, '通过'), 'fail': col(R, '失败'),
+           'skip': col(D, '跳过')}.get(state, '')
+    print('  [%d/%d] %s %s %s %s' % (i, n, _pad(name, 26), col(D, '·' * 8), tag, note), flush=True)
+
+
+def fmt_svc_state(state, colored=True):
+    """将 systemd 状态转为直观中文（带可选配色）。"""
+    st = (state or 'unknown').strip().lower()
+    mapping = {
+        'active': ('运行中', G),
+        'activating': ('启动中', Y),
+        'reloading': ('重载中', Y),
+        'inactive': ('已停止', D),
+        'deactivating': ('停止中', Y),
+        'failed': ('已失败', R),
+        'unknown': ('未安装', D),
+    }
+    label, clr = mapping.get(st, ('未知(%s)' % st, Y))
+    return col(clr, label) if colored else label
+
+
+def fmt_listen_state(port, listening, colored=True):
+    """将业务端口监听状态格式化为中文。"""
+    if port and listening:
+        s = '%s（监听中）' % port
+        return col(G, s) if colored else s
+    if port:
+        s = '%s（未监听）' % port
+        return col(R, s) if colored else s
+    return col(R, '未监听') if colored else '未监听'
+
+
+def fmt_routes_status(raw_line, routes_state=None):
+    """将 soco 原生 `load routes config ...` 日志行解析为直观中文。"""
+    s = (raw_line or '').strip()
+    if not s or s == '-':
+        return col(D, '未启用或暂无加载记录')
+    low = s.lower()
+    if 'fail' in low or 'error' in low:
+        return col(R, '加载失败（请执行 soco logs 40 排查）')
+    m_num = re.search(r'routes\s+num:\s*(\d+)', s, re.I)
+    m_en = re.search(r'enable:\s*(true|false)', s, re.I)
+    if m_num:
+        cnt = int(m_num.group(1))
+        enabled = (m_en.group(1).lower() == 'true') if m_en else True
+        if not enabled:
+            return col(D, '已停用（enable=false）')
+        if cnt == 0:
+            return '已加载（0 组规则，默认直连）'
+        area = (routes_state or {}).get('area_name') or ''
+        area_note = (' · 出站 %s' % area) if area else ''
+        return col(G, '已启用（%d 组规则%s）' % (cnt, area_note))
+    return s
+
+
+def _url_host(url):
+    """从 webapi_url 提取可读域名/主机名，便于状态与多机场列表展示。"""
+    s = (url or '').strip()
+    if not s:
+        return '-'
+    try:
+        p = urllib.parse.urlsplit(s if '://' in s else ('https://' + s))
+        return p.netloc or s
+    except Exception:
+        return s
+
+
+def _proc_metrics(pid):
+    """读取进程运行时长、内存与 CPU，返回 (中文汇总, 内存简写)。"""
+    if not pid or pid in ('0', ''):
+        return '-', '-'
+    raw = out(['ps', '-o', 'etime=,rss=,pcpu=', '-p', str(pid)]).split()
+    if len(raw) >= 3 and raw[1].isdigit():
+        mb = int(raw[1]) // 1024
+        return '已运行 %s  ·  内存 %d MB  ·  CPU %s%%' % (raw[0], mb, raw[2]), '%d MB' % mb
+    text = ' '.join(raw) or '-'
+    return text, '-'
 
 
 def table(rows, headers):
@@ -612,10 +690,10 @@ def _line_epoch(ln):
     return None
 
 
-def _user_num_from_logfiles(svc='soco'):
+def _user_num_from_logfiles(svc='soco', log_dirs=None):
     """从 soco 自己的文件日志里取最后一条 current user num（**只作历史参考**）。
     log_level=error 时 journal 里不再有 INFO 行（这是刻意的，只记错误），
-    但文件日志（/etc/soga/{soga,so}-*.log）里可能还留着历史快照。
+    但文件日志（/etc/soga/{soga,so}-*.log 或实例私有目录）里可能还留着历史快照。
 
     ⚠ 只认**本次启动之后**写的行：
       · 文件 mtime 早于本次启动 → 整份跳过（soga 按天切分，重启不重写）；
@@ -625,7 +703,8 @@ def _user_num_from_logfiles(svc='soco'):
     出现过「daemon.log 里 Nov 26 03:03:37 的 498 被当成当前人数」的假告警。
     """
     start_epoch = service_start_epoch(svc)
-    for d in ('/etc/soga', '/usr/local/soco'):
+    dirs = tuple(log_dirs) if log_dirs else ('/etc/soga', '/usr/local/soco')
+    for d in dirs:
         p = Path(d)
         if not p.is_dir():
             continue
@@ -660,7 +739,7 @@ def _user_num_from_logfiles(svc='soco'):
     return None, None, None
 
 
-def last_user_num(svc, with_src=False, conf_path=None):
+def last_user_num(svc, with_src=False, conf_path=None, log_dirs=None):
     """本地用户数：journal（current user num / adapter）→ 文件日志兜底 → 状态化提示。
 
     with_src=True 时返回 (人数, 来源说明)。
@@ -674,14 +753,14 @@ def last_user_num(svc, with_src=False, conf_path=None):
     anums = re.findall(r'\[soco\]\s+users=(\d+)', jlog)
     if anums:
         return (anums[-1], 'adapter（实时）') if with_src else anums[-1]
-    n, f, mt = _user_num_from_logfiles(svc)
+    n, f, mt = _user_num_from_logfiles(svc, log_dirs=log_dirs)
     if n:
         return (n, '日志文件 %s 里 %s 的值' % (f, mt)) if with_src else n
     lvl = level_of(conf_path or DEF['conf'])
     if lvl == 'error':
         msg = '不可读：当前 log_level=error，用 --log-level info 重装后可读'
     else:
-        msg = '等待首次同步（启动后约 60s 内更新）'
+        msg = '等待首次同步（启动后约 60 秒内更新）'
     return ('-', msg) if with_src else '-'
 
 
@@ -768,9 +847,9 @@ def _node_type_map(st):
         (st or 'vless').lower(), (st or 'vless').lower())
 
 
-def panel_users(c):
-    """面板 /UniProxy/user 条数（None = 取不到）。"""
-    conf = Path(c['conf'])
+def panel_users(c, conf_path=None):
+    """面板 /UniProxy/user 条数（None = 取不到）。支持主配置或指定实例配置文件。"""
+    conf = Path(conf_path or c['conf'])
     if not conf.is_file():
         return None
     url, nid, key = key_of(conf, 'webapi_url'), key_of(conf, 'node_id'), key_of(conf, 'webapi_key')
@@ -874,7 +953,7 @@ def print_panel_reality_summary(pc, stype='vless'):
         kv('VLESS flow', info['flow'] or col(Y, '(空 — 建议面板设为 xtls-rprx-vision)'))
         if not pk or not pbk:
             warn('面板该 VLESS+REALITY 节点缺少私钥或公钥：请到 XBoard 面板节点编辑页生成并保存'
-                 '（或用 so-console reality gen 生成后贴入面板）')
+                 '（或用 soco reality gen 生成后贴入面板）')
     elif info['tls'] == 1:
         kv('VLESS 传输安全', 'TLS（tls=1，SNI=%s）' % (info['server_name'] or '-'))
     else:
@@ -1097,7 +1176,7 @@ def det_port(c):
     p = port_of_service(c['service'])            # 以主进程实际监听为准
     if p:
         return p
-    if c['port']:
+    if c.get('port'):
         return c['port']
     conf = Path(c['conf'])
     if conf.is_file():
@@ -2138,23 +2217,23 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                                (pkg / 'packaging' / 'soco-watchdog.py', bd / 'soco-watchdog.py', 0o755),
                                (pkg / 'packaging' / 'routes-guard.py', bd / 'routes-guard.py', 0o755),
                                (pkg / 'amd64' / 'src' / 'licence-sink.py', bd / 'licence' / 'sink.py', 0o755),
-                               (pkg / 'packaging' / 'soco-multi.sh', Path('/usr/bin/soco'), 0o755),
+                               (pkg / 'packaging' / 'soco-multi.sh', Path('/usr/bin/soco-multi'), 0o755),
                                (pkg / 'packaging' / 'soga-compat.sh', Path('/usr/bin/soga'), 0o755)):
             if src.is_file():
                 shutil.copy2(src, dst)
                 os.chmod(dst, mode)
-        # 确保全局命令 so-console 可用，退出菜单后直接执行不会 command not found
+        # 统一全局命令入口：/usr/local/bin/soco 与 /usr/bin/soco 均指向主控制台；保留 so-console 兼容软链
         console_src = (pkg / 'console' / 'so-console').resolve()
         if console_src.is_file():
-            try:
-                Path('/usr/local/bin').mkdir(parents=True, exist_ok=True)
-                link = Path('/usr/local/bin/so-console')
-                if not (link.exists() and link.resolve() == console_src):
-                    if link.is_symlink() or link.exists():
-                        link.unlink()
-                    link.symlink_to(console_src)
-            except OSError:
-                pass
+            for link_path in (Path('/usr/local/bin/soco'), Path('/usr/bin/soco'), Path('/usr/local/bin/so-console')):
+                try:
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    if not (link_path.is_symlink() and link_path.resolve() == console_src):
+                        if link_path.is_symlink() or link_path.exists():
+                            link_path.unlink()
+                        link_path.symlink_to(console_src)
+                except OSError:
+                    pass
         if pkg != Path(ctx['pkg']):
             ctx['pkg'] = str(pkg)      # 记住实际项目目录，后续命令都好使
     step(i, n_steps, '目录与二进制', 'ok', 'soco %s' % human_size(bd / 'soco'))
@@ -2265,7 +2344,7 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 step(i, n_steps, 'systemd 单元', 'fail',
                      '面板接口拉不到节点 config / server_port（实例不会监听端口）')
                 warn('检查 webapi_url / webapi_key / node_id（%s）' % conf_path)
-                warn('若确认不要再这个实例：so-console inst remove %s --yes' % name)
+                warn('若确认不要再这个实例：soco inst remove %s --yes' % name)
                 if not conf_existed:
                     try:
                         conf_path.unlink(missing_ok=True)   # 没起过服务的失败部署不留半截配置
@@ -2368,10 +2447,10 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 reasons.append('nft dnat 未生效（%s）' % ((nft_err or '查 nft list ruleset').strip()[:80]))
             step(i, n_steps, 'systemd 单元', 'fail', '；'.join(reasons))
             if not sink_up:
-                warn('sink 服务 %s，但 38443 没在监听 —— 看日志： so-console logs soco-licence-sink 40'
-                     % svc_state('soco-licence-sink'))
+                warn('sink 服务 %s，但 38443 没在监听 —— 看日志： soco logs soco-licence-sink 40'
+                     % fmt_svc_state(svc_state('soco-licence-sink'), colored=False))
             if not nft_ok:
-                warn('闸门 nft 转发未就位 —— 看日志： so-console logs soco-sink-redirect 40')
+                warn('闸门 nft 转发未就位 —— 看日志： soco logs soco-sink-redirect 40')
 
     i += 1
     step(i, n_steps, '启动与状态', 'run')
@@ -2418,15 +2497,15 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                  % (expect or '-',
                     '；该端口已被别的进程占用（检查面板给这个节点的 server_port）' if busy else '',
                     waited))
-            warn('看日志： so-console logs %s 120' % svc)
+            warn('看日志： soco logs %s 120' % svc)
         elif st == 'active':
             start_failed = True
             step(i, n_steps, '启动与状态', 'fail', 'active 但 :%s 未监听（%.0fs）' % (port or '-', waited))
-            warn('看日志： so-console logs %s 120' % svc)
+            warn('看日志： soco logs %s 120' % svc)
         else:
             start_failed = True
             step(i, n_steps, '启动与状态', 'fail', st or 'unknown')
-            warn('看日志： so-console logs %s 120' % svc)
+            warn('看日志： soco logs %s 120' % svc)
 
     i += 1
     failed = 0
@@ -2449,7 +2528,7 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                 sb = ensure_probe_client(ctx)
             if sb is None:
                 step(i, n_steps, '真实握手验证', 'skip', '自动补装 sing-box-probe 失败（不影响服务运行）')
-                warn('可手动安装 sing-box 到 %s/sing-box-probe 后执行 so-console probe 3' % ctx['bin_dir'])
+                warn('可手动安装 sing-box 到 %s/sing-box-probe 后执行 soco probe 3' % ctx['bin_dir'])
             else:
                 # 重启后第一轮可能还在拉用户（实测有 1/3 的假失败），失败就等 15 s 再来一轮
                 rc, s, line, tries = 1, '', [], 0
@@ -2474,20 +2553,20 @@ def deploy(ctx, node_id, stype, url, key, soga_key='', cert=None, name='main', y
                     step(i, n_steps, '真实握手验证', 'fail', (line[0] if line else s.strip()[-80:]))
                     failed += 1
 
-    head('完成')
-    kv('服务', '%s.service (%s)' % (svc, svc_state(svc)))
+    head('部署完成')
+    kv('服务单元', '%s.service（%s）' % (svc, fmt_svc_state(svc_state(svc))))
     kv('配置文件', str(conf_path))
-    kv('面板', url)
+    kv('面板地址', url)
     shown_key = key if key_src == 'auto' else masked_key
     kv('面板密钥 webapi_key', '%s  %s（必须与面板一致）' % (shown_key, key_note))
     kv('授权密钥 soga_key', '%s…（本工程不校验，可随意）' % soga_key[:8])
     if cert.get('mode') and cert['mode'] not in ('panel', 'reality', 'none'):
-        kv('证书', '%s / %s' % (cert.get('cert_file', '-'), cert.get('key_file', '-')))
+        kv('证书路径', '%s / %s' % (cert.get('cert_file', '-'), cert.get('key_file', '-')))
     elif stype == 'vless' and not cert.get('mode'):
         kv('传输安全', 'VLESS REALITY / 无本地证书（由 XBoard 面板下发）')
     elif cert.get('mode') == 'panel':
-        kv('证书', '由面板下发（soga.conf cert_mode 留空）')
-    kv('下一步', 'so-console status / probe 3 / doctor' + (' / reality show' if stype == 'vless' else ''))
+        kv('证书方式', '由面板下发（soga.conf cert_mode 留空）')
+    kv('常用命令', 'soco status / soco probe 3 / soco doctor' + (' / soco reality show' if stype == 'vless' else ''))
     if key_src == 'auto':
         warn('面板密钥是本机随机生成的：要么把它填进面板的 webapi_key（与 soga_key 同一串），'
              '要么用 --webapi-key <面板给的串> 重跑一次')
@@ -2748,7 +2827,7 @@ def cmd_install(c, a):
     if not has_args and not sys.stdin.isatty():
         # 管道 / CI / `curl … | bash` 场景没有 TTY：明确告知怎么给参数，别让向导读 EOF
         bad('非交互模式必须给 --node-id 与 --url；'
-            '例：so-console install --node-id 12 --type ss --url https://panel.example.com '
+            '例：soco install --node-id 12 --type ss --url https://panel.example.com '
             '--webapi-key <面板的 webapi_key>')
         return 2
     if has_args:
@@ -2850,40 +2929,108 @@ def cert_from_args(a, stype, c, validate=False):
 
 
 # ══════════════════════════════════════════════════════════════ commands
-def cmd_status(c, _a):
+def _render_instance_status(c, name):
+    """展示指定多机场实例的完整中文状态卡片（供 `soco inst status <名>` 与 `soco status <名>` 共用）。"""
+    d = Path(c['inst_dir'])
+    conf_path = d / ('%s.conf' % name)
+    if not conf_path.is_file():
+        bad('实例 %s 不存在（运行 soco inst list 查看全部实例）' % name)
+        return 1
+    sv = inst_service(c, name)
+    st_raw = svc_state(sv)
+    pid = main_pid(sv)
+    restarts = out(['systemctl', 'show', sv, '-p', 'NRestarts', '--value']) or '0'
+    port = port_of_service(sv)
+    listening = bool(port) and port_listening(port)
+    metrics, _mem = _proc_metrics(pid)
+    nid = key_of(conf_path, 'node_id', '-')
+    stype = key_of(conf_path, 'server_type', '-')
+    url = key_of(conf_path, 'webapi_url', '-')
+    priv_dir = key_of(conf_path, 'log_file_dir', str(d / 'instances' / name) + '/')
+    log = journal(sv, '-10min')
+
+    head('多机场实例状态  %s  %s' % (name, time.strftime('%F %T')))
+    kv('实例名称', '%s（单元 %s.service）' % (name, sv))
+    kv('节点信息', '节点 #%s  ·  %s  ·  %s' % (nid, (stype or '-').upper(), _url_host(url)))
+    kv('配置文件', str(conf_path))
+    kv('运行状态', '%s  PID=%s  重启=%s次' % (fmt_svc_state(st_raw), pid or '-', restarts))
+    if pid and pid not in ('0', ''):
+        kv('运行时长 / 资源', metrics)
+    kv('业务端口', fmt_listen_state(port, listening))
+    unum, usrc = last_user_num(sv, with_src=True, conf_path=conf_path,
+                               log_dirs=(priv_dir, str(d)))
+    if usrc.endswith('（实时）'):
+        kv('本地用户数', '%s 人' % unum)
+    elif unum == '-':
+        kv('本地用户数', '%s（%s）' % (unum, usrc))
+    else:
+        kv('本地用户数', '%s 人（历史快照，仅供参考）' % unum)
+    kv('近 10 分钟日志', '授权异常=%d  认证失败=%d  转发记录=%d'
+       % (log.count('soga key'), log.count('auth failed'), log.count('tcp relay')))
+    kv('流媒体分流', fmt_routes_status(last_routes_line(sv), routes_state_load()))
+    kv('私有日志目录', priv_dir)
+    kv('快捷管理', 'soco inst edit %s ｜ soco restart %s ｜ soco inst probe %s ｜ soco inst log %s'
+       % (name, name, name, name))
+    return 0
+
+
+def cmd_status(c, a):
+    target = clean_input(getattr(a, 'target', None) or '')
+    if target and target.lower() not in ('main', c['service'], 'soga'):
+        main_stem = Path(c['conf']).stem
+        t_norm, t_err = normalize_inst_name(target, main_stem=main_stem)
+        if t_err:
+            bad(t_err)
+            return 2
+        return _render_instance_status(c, t_norm)
+
     svc = c['service']
-    head('状态总览  %s' % time.strftime('%F %T'))
+    conf_p = Path(c['conf'])
+    nid = key_of(conf_p, 'node_id', '') if conf_p.is_file() else ''
+    stype = key_of(conf_p, 'server_type', '') if conf_p.is_file() else ''
+    url = key_of(conf_p, 'webapi_url', '') if conf_p.is_file() else ''
+    head('主节点状态总览（默认 %s）  %s' % (svc, time.strftime('%F %T')))
     pid = main_pid(svc)
     port = port_of_service(svc) or det_port(c)
+    restarts = out(['systemctl', 'show', svc, '-p', 'NRestarts', '--value']) or '0'
     log = journal(svc, '-10min')
-    kv('架构', '%s (host=%s)' % (c['arch'] or arch(), arch()))
-    kv('主服务', '%s pid=%s restarts=%s' % (svc_state(svc), pid or '-',
-                                            out(['systemctl', 'show', svc, '-p', 'NRestarts', '--value'])))
+    if nid:
+        kv('主节点（默认）', '节点 #%s  ·  %s  ·  %s' % (nid, (stype or '-').upper(), _url_host(url)))
+    else:
+        kv('主节点（默认）', col(Y, '尚未配置（运行 soco install 开始部署）'))
+    kv('系统架构', '%s（当前主机 %s）' % (c['arch'] or arch(), arch()))
+    kv('主服务状态', '%s  PID=%s  重启=%s次' % (fmt_svc_state(svc_state(svc)), pid or '-', restarts))
     if pid and pid not in ('0', ''):
-        raw = out(['ps', '-o', 'etime=,rss=,pcpu=', '-p', pid]).split()
-        if len(raw) >= 3 and raw[1].isdigit():
-            kv('运行时长/内存/CPU', '%s / %d MB / CPU %s%%' % (raw[0], int(raw[1]) // 1024, raw[2]))
-        else:
-            kv('运行时长/内存/CPU', ' '.join(raw) or '-')
-    kv('业务端口', '%s (%s)' % (port or '-', 'LISTEN' if port and port_listening(port) else 'DOWN'))
+        metrics, _mem = _proc_metrics(pid)
+        kv('运行时长 / 资源', metrics)
+    kv('业务端口', fmt_listen_state(port, bool(port) and port_listening(port)))
     unum, usrc = last_user_num(svc, with_src=True, conf_path=c['conf'])
     if usrc.endswith('（实时）'):
-        kv('用户（本地）', unum)
+        kv('本地用户数', '%s 人' % unum)
     elif unum == '-':
-        kv('用户（本地）', '%s  %s' % (unum, usrc))
+        kv('本地用户数', '%s（%s）' % (unum, usrc))
     else:
-        kv('用户（本地）', '%s（历史快照，仅供参考）' % unum)
-    kv('闸门计数(10m)', 'key_err=%d auth_fail=%d relay=%d'
+        kv('本地用户数', '%s 人（历史快照，仅供参考）' % unum)
+    kv('近 10 分钟日志', '授权异常=%d  认证失败=%d  转发记录=%d'
        % (log.count('soga key'), log.count('auth failed'), log.count('tcp relay')))
-    kv('流媒体分流', last_routes_line(svc))
-    for u in ('soco-licence-sink', 'soco-sink-redirect', 'soco-watchdog'):
-        kv(u, svc_state(u))
-    main_stem = Path(c['conf']).stem
-    insts = sorted(p.stem for p in Path(c['inst_dir']).glob('*.conf')
-                   if p.stem not in ('soga', 'soco', main_stem))
-    kv('实例', ', '.join(insts) or '-')
+    kv('流媒体分流', fmt_routes_status(last_routes_line(svc), routes_state_load()))
+    kv('授权拦截服务 (sink)', fmt_svc_state(svc_state('soco-licence-sink')))
+    redir_st = svc_state('soco-sink-redirect')
+    kv('本地转发规则 (nft)', col(G, '已生效') if redir_st == 'active' else fmt_svc_state(redir_st))
+    kv('探活守护 (watchdog)', fmt_svc_state(svc_state('soco-watchdog')))
+    insts = _list_inst_names(c)
+    if insts:
+        summaries = []
+        for n in insts:
+            sv = inst_service(c, n)
+            ist = fmt_svc_state(svc_state(sv), colored=False)
+            ip = port_of_service(sv)
+            summaries.append('%s(%s%s)' % (n, ist, (':%s' % ip) if ip else ''))
+        kv('多机场实例', '共 %d 个：%s（运行 soco inst 管理）' % (len(insts), '，'.join(summaries)))
+    else:
+        kv('多机场实例', col(D, '暂无（运行 soco inst 或菜单选 2 管理多机场）'))
     binf = Path(c['bin_dir']) / 'soco'
-    kv('主程序', (out(['sha256sum', str(binf)])[:16] or '-') if binf.is_file() else 'MISSING')
+    kv('主程序指纹', (out(['sha256sum', str(binf)])[:16] or '-') if binf.is_file() else col(R, '缺失'))
     return 0
 
 
@@ -2898,17 +3045,26 @@ def cmd_service(c, a):
             act = picked[0]
         else:
             act = 'status'
-    if act not in ('start', 'stop', 'restart', 'status'):
-        bad('用法：service start|stop|restart|status（收到 %s）' % act)
+    if act not in ('start', 'stop', 'restart', 'status', 'enable', 'disable'):
+        bad('用法：soco service start|stop|restart|status|enable|disable（收到 %s）' % act)
         return 2
     if act == 'status':
-        return cmd_status(c, a)
-    head('%s %s' % (act, svc))
+        return cmd_status(c, argparse.Namespace(target=None))
+    act_cn = {'start': '启动', 'stop': '停止', 'restart': '重启',
+              'enable': '开启开机自启', 'disable': '取消开机自启'}.get(act, act)
+    head('%s主服务  %s' % (act_cn, svc))
+    if act in ('enable', 'disable'):
+        rc, s = sh(['systemctl', act, svc + '.service'])
+        if rc != 0:
+            bad(s.strip() or ('systemctl %s %s 失败（rc=%d）' % (act, svc, rc)))
+            return 1
+        ok('已%s：%s.service' % (act_cn, svc))
+        return 0
     if act == 'stop':
         # 停主服务时先停 watchdog，防止 90 秒后 watchdog 把用户主动停掉的 soco 自动拉起来
         if svc_state('soco-watchdog') == 'active':
             sh(['systemctl', 'stop', 'soco-watchdog.service'])
-            ok('已同步停止 soco-watchdog（避免自动拉起已停用的主服务）')
+            ok('已同步停止探活守护 soco-watchdog（避免自动拉起已停用的主服务）')
     else:
         for u in ('soco-licence-sink', 'soco-sink-redirect'):
             sh(['systemctl', 'start', u])
@@ -2916,9 +3072,9 @@ def cmd_service(c, a):
     if rc != 0:
         bad(s.strip() or ('systemctl %s %s 失败（rc=%d）' % (act, svc, rc)))
         return 1
-    ok(s.strip() or 'done')
+    ok(s.strip() or ('%s命令已执行' % act_cn))
     if act in ('start', 'restart'):
-        # 以前固定 sleep 2 就打 status：soco 实测要 10–19 s 才监听，用户看到 DOWN 会以为重启失败
+        # 以前固定 sleep 2 就打 status：soco 实测要 10–19 s 才监听，用户看到未监听会以为重启失败
         port = ''
         for _ in range(24):
             time.sleep(1.5)
@@ -2926,48 +3082,68 @@ def cmd_service(c, a):
             if port and port_listening(port):
                 break
         if port and port_listening(port):
-            ok(':%s 已就绪' % port)
+            ok('业务端口 :%s 已监听就绪' % port)
         else:
-            warn('端口还没起来（实测就绪 10–19 s），稍后 so-console status / logs 看一眼')
+            warn('端口尚未监听（实测就绪需 10–19 秒），稍后执行 soco status / soco logs 查看')
         if out(['systemctl', 'is-enabled', 'soco-watchdog.service']) == 'enabled':
             sh(['systemctl', 'start', 'soco-watchdog.service'])
     else:
         time.sleep(1)
-    return cmd_status(c, a)
+    return cmd_status(c, argparse.Namespace(target=None))
 
 
-def cmd_users(c, _a):
-    head('用户数对照')
-    local, lsrc = last_user_num(c['service'], with_src=True, conf_path=c['conf'])
-    kv('本地（日志）', local if lsrc.endswith('（实时）') else '%s  %s' % (local, lsrc))
-    n = panel_users(c)
+def _render_users_compare(c, svc, conf_path, title='用户数对照', log_dirs=None):
+    """主节点与多机场实例共用的「本地 vs 面板用户数」对照视图。"""
+    head(title)
+    local, lsrc = last_user_num(svc, with_src=True, conf_path=conf_path, log_dirs=log_dirs)
+    kv('本地（日志）', ('%s 人' % local) if lsrc.endswith('（实时）') else '%s  %s' % (local, lsrc))
+    n = panel_users(c, conf_path=conf_path)
     if n is None:
-        bad('面板接口失败（查 webapi_url / webapi_key / 网络）')
+        bad('面板接口拉取失败（查 webapi_url / webapi_key / 网络）')
         return 1
     kv('面板（UniProxy）', '%d 个用户' % n)
-    lvl = level_of(c['conf'])
+    lvl = level_of(conf_path)
     if local == '-':
-        if svc_state(c['service']) != 'active':
-            warn('主服务未运行（so-console service start）；面板侧 %d 个用户' % n)
+        if svc_state(svc) != 'active':
+            warn('服务未运行（执行 soco start）；面板侧 %d 个用户' % n)
         elif lvl == 'info':
-            warn('log_level=info 已开，但还没读到同步行（刚重启？）——等一个 check_interval（60 s）再看')
+            warn('log_level=info 已开，但还没读到同步行（刚重启？）——等一个 check_interval（60 秒）再看')
         else:
             warn('本地人数读不到（当前 log_level=error）；面板侧 %d 个用户；'
-                 '要本地对照就带 --log-level info 重装一次（会重启 soco，约 15 s）' % n)
+                 '要本地对照就带 --log-level info 重装一次（会重启服务，约 15 秒）' % n)
     elif lsrc.endswith('（实时）'):
         if local == str(n):
             ok('对照一致（本地实时）')
         else:
-            warn('本地 %s ≠ 面板 %d → 服务端日志可能还没拉齐，等一个 check_interval（60 s）再看；'
-                 '仍不一致就 so-console logs %s 80' % (local, n, c['service']))
+            warn('本地 %s ≠ 面板 %d → 服务端日志可能还没拉齐，等一个 check_interval（60 秒）再看；'
+                 '仍不一致请看 soco logs %s 80' % (local, n, svc))
     else:
-        # 历史快照不能当"本地人数"去和面板比 —— 以前会因此报出一条假的「不一致」
         warn('本地只有历史快照（%s），不参与一致性判断；面板侧 %d 个。'
-             '要实时对照就带 --log-level info 重装（会重启 soco）' % (lsrc, n))
+             '要实时对照请带 --log-level info 重装' % (lsrc, n))
     return 0
 
 
+def cmd_users(c, a):
+    target = clean_input(getattr(a, 'target', None) or '')
+    if target and target.lower() not in ('main', c['service'], 'soga'):
+        main_stem = Path(c['conf']).stem
+        t_norm, t_err = normalize_inst_name(target, main_stem=main_stem)
+        if t_err:
+            bad(t_err)
+            return 2
+        conf_p = Path(c['inst_dir']) / ('%s.conf' % t_norm)
+        if not conf_p.is_file():
+            bad('实例 %s 不存在（运行 soco inst list）' % t_norm)
+            return 1
+        priv_dir = key_of(conf_p, 'log_file_dir', str(Path(c['inst_dir']) / 'instances' / t_norm) + '/')
+        return _render_users_compare(c, inst_service(c, t_norm), conf_p,
+                                     title='多机场用户数对照  %s' % t_norm,
+                                     log_dirs=(priv_dir, str(c['inst_dir'])))
+    return _render_users_compare(c, c['service'], c['conf'], title='主节点用户数对照')
+
+
 def cmd_probe(c, a):
+    conf_p = getattr(a, 'conf_path', None) or c['conf']
     n = str(getattr(a, 'count', None) or '3')
     if n not in ('all', 'full'):
         try:
@@ -2981,12 +3157,12 @@ def cmd_probe(c, a):
         n = str(cnt)
     script = probe_script(c)
     if n in ('all', 'full') and sys.stdin.isatty():
-        total = panel_users(c)
+        total = panel_users(c, conf_path=conf_p)
         if not confirm('probe all 会逐个用户真实握手%s，可能跑很久，继续？'
                        % ('（面板 %d 个）' % total if total else '')):
             return 0
     if script is None:
-        bad('找不到 probe_many.py（先 so-console install，或放进 %s）' % c['bin_dir'])
+        bad('找不到 probe_many.py（先执行 soco install，或放进 %s）' % c['bin_dir'])
         return 2
     sb = probe_client(c)
     if sb is None or not _singbox_version_ok(sb):
@@ -2997,17 +3173,18 @@ def cmd_probe(c, a):
         return 2
     idx = (getattr(a, 'idx', None) or '').replace(' ', '')
     if idx and not re.fullmatch(r'\d+(,\d+)*', idx):
-        bad('用户索引只能是逗号分隔的数字：%s（例：probe 3 1,2,3）' % idx)
+        bad('用户索引只能是逗号分隔的数字：%s（例：soco probe 3 1,2,3）' % idx)
         return 2
     cmd = ['python3', '-u', str(script), n]
     if idx:
         cmd.append(idx)
     probe_env = {
-        'SO_PROBE_CONF': str(c['conf']),
+        'SO_PROBE_CONF': str(conf_p),
         'SO_BIN_DIR': str(c['bin_dir']),
         'SO_SBOX': str(sb),
     }
-    head('真实握手  %s' % ' '.join(cmd[2:]))
+    label_conf = ('（%s）' % Path(conf_p).stem) if str(conf_p) != str(c['conf']) else ''
+    head('真实握手验证%s  %s' % (label_conf, ' '.join(cmd[2:])))
     t0 = time.time()
     total_ok = total_n = None
     seen_fail = False
@@ -3056,21 +3233,21 @@ def cmd_gate(c, _a):
     svc = c['service']
     hosts_ok = hosts_has_all(read_hosts(), LICENCE_HOSTS)
     checks = [
-        ('主服务 active', svc_state(svc) == 'active'),      # 服务没在跑时谈「闸门被压制」没意义
-        ('hosts 4 条授权域名', hosts_ok),
-        ('sink 服务', svc_state('soco-licence-sink') == 'active'),
-        ('sink 监听 38443', port_listening('38443', proto='tcp')),
-        ('nft dnat 127.0.0.1:443', nft_redir_ok()),
-        ('10 分钟无 key 错误', journal(svc).count('soga key') == 0),
+        ('主服务运行中', svc_state(svc) == 'active'),      # 服务没在跑时谈「闸门被压制」没意义
+        ('hosts 4 条授权域名已拦截', hosts_ok),
+        ('授权拦截服务 (sink) 运行中', svc_state('soco-licence-sink') == 'active'),
+        ('sink 端口 :38443 监听中', port_listening('38443', proto='tcp')),
+        ('本地转发规则 (nft dnat 127.0.0.1:443)', nft_redir_ok()),
+        ('近 10 分钟无授权异常', journal(svc).count('soga key') == 0),
     ]
     for name, good in checks:
         (ok if good else bad)(name)
     pid = main_pid(svc)
     if pid and pid != '0':
-        kv('已运行', out(['ps', '-o', 'etime=', '-p', pid]))
+        kv('已运行时长', out(['ps', '-o', 'etime=', '-p', pid]))
     good = all(v for _, v in checks)
     say('')
-    (ok if good else bad)('结论：%s' % ('闸门已被压制' if good else '闸门可能生效 → so-console install 修复'))
+    (ok if good else bad)('结论：%s' % ('闸门已被压制（正常）' if good else '闸门可能生效 → 请执行 soco install 修复'))
     return 0 if good else 1
 
 
@@ -3349,7 +3526,7 @@ def _restart_soco_for_routes(c):
         if port and port_listening(port):
             ok('%s 已重启并就绪（:%s）' % (svc, port))
         else:
-            warn('%s 已触发重启，端口就绪中，请稍后 so-console status / routes 查看' % svc)
+            warn('%s 已触发重启，端口就绪中，请稍后 soco status / soco routes 查看' % svc)
     return restarted
 
 
@@ -3371,7 +3548,7 @@ def _routes_apply(c, area, user_uuid, yes=False):
     kv('架构', '%s（amd64 / arm64 通用）' % (c['arch'] or arch()))
     if not yes:
         if not sys.stdin.isatty():
-            bad('非交互覆盖配置需要加 --yes：so-console routes setup --area "%s" --uuid <UUID> --yes' % area['name'])
+            bad('非交互覆盖配置需要加 --yes：soco routes setup --area "%s" --uuid <UUID> --yes' % area['name'])
             return 2
         if not confirm('确认写入 %s 并重启 soco 使流媒体分流生效？' % rp, default='y'):
             warn('已取消')
@@ -3435,7 +3612,7 @@ def _routes_apply(c, area, user_uuid, yes=False):
         loaded = _recent_routes_load_line(c['service'])
         kv('本次加载状态', loaded)
         if loaded != '-' and ('fail' in loaded.lower() or 'error' in loaded.lower()):
-            warn('soco 加载 routes.toml 出现错误，请执行 so-console logs 40 排查')
+            warn('soco 加载 routes.toml 出现错误，请执行 soco logs 40 排查')
             return 1
         ok('流媒体分流已生效：%s（%s:%d）' % (area['name'], area['domain'], area['port']))
         return 0
@@ -3489,7 +3666,7 @@ def cmd_routes(c, a):
                 return 2
         else:
             if not sys.stdin.isatty():
-                bad('非交互模式需指定地区与 UUID：so-console routes setup --area TW --uuid <UUID> --yes')
+                bad('非交互模式需指定地区与 UUID：soco routes setup --area TW --uuid <UUID> --yes')
                 return 2
             items = [(str(i + 1), s['name'], '%-8s  %s:%d' % (s['name'], s['domain'], s['port']))
                      for i, s in enumerate(svcs)]
@@ -3542,7 +3719,7 @@ def cmd_routes(c, a):
                 return 2
         else:
             if not sys.stdin.isatty():
-                bad('非交互模式需指定 --uuid：so-console routes uuid --uuid <UUID>')
+                bad('非交互模式需指定 --uuid：soco routes uuid --uuid <UUID>')
                 return 2
             cur_uid = st.get('uuid') or ''
             if cur_uid:
@@ -3576,7 +3753,7 @@ def cmd_routes(c, a):
             return 0
         if not getattr(a, 'yes', False):
             if not sys.stdin.isatty():
-                bad('非交互停用需要加 --yes：so-console routes disable --yes')
+                bad('非交互停用需要加 --yes：soco routes disable --yes')
                 return 2
             if not confirm('确认停用流媒体分流（备份并移除 %s 后重启 soco）？' % rp):
                 warn('已取消')
@@ -3607,7 +3784,7 @@ def cmd_routes(c, a):
         kv('已保存地区', '%s（%s:%s）' % (st.get('area_name', '-'), st.get('domain', '-'), st.get('port', '-')))
         kv('已保存 UUID', (st['uuid'][:8] + '…') if st.get('uuid') else '未设置')
     if not rp.is_file():
-        warn('当前未配置 %s（运行 so-console routes setup 或菜单选 11 → 1 一键配置）' % rp)
+        warn('当前未配置 %s（运行 soco routes setup 或菜单选 11 → 1 一键配置）' % rp)
         return 1
     t = rp.read_text(encoding='utf-8', errors='replace')
     if act == 'validate':
@@ -3616,7 +3793,7 @@ def cmd_routes(c, a):
             ok(detail)
             return 0
         bad('toml 校验失败：%s' % detail)
-        warn('重新运行 so-console routes setup 可覆盖修复，或 routes disable 停用')
+        warn('重新运行 soco routes setup 可覆盖修复，或 soco routes disable 停用')
         return 1
     kv('文件', str(rp))
     kv('规则组数', len(re.findall(r'^\[\[routes\]\]', t, re.M)))
@@ -3642,7 +3819,7 @@ def cmd_routes(c, a):
             if typ and typ.group(1) == 'direct':
                 desc = 'direct（默认直连）'
             print('   %s  %-34s %s' % (col(D, '#%02d' % idx), desc, col(D, head_ln[:40])))
-    kv('快捷操作', 'so-console routes setup（切换地区）｜ routes uuid（改 UUID）｜ routes disable（停用）')
+    kv('快捷操作', 'soco routes setup（切换地区）｜ soco routes uuid（改 UUID）｜ soco routes disable（停用）')
     return 0
 
 
@@ -3650,42 +3827,154 @@ def inst_service(c, name):
     return '%s@%s' % (c['service'], name)
 
 
+def _rewrite_inst_conf_paths(conf_path, old_name, new_name, inst_dir, bin_dir):
+    """重命名多机场实例时原子替换配置内的私有日志/缓存/自签证书目录路径。"""
+    p = Path(conf_path)
+    if not p.is_file():
+        return
+    old_priv = str(Path(inst_dir) / 'instances' / old_name)
+    new_priv = str(Path(inst_dir) / 'instances' / new_name)
+    old_cert = str(Path(bin_dir) / 'cert' / old_name)
+    new_cert = str(Path(bin_dir) / 'cert' / new_name)
+    lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+    out_lines = []
+    for ln in lines:
+        if '=' in ln and not ln.lstrip().startswith('#'):
+            k, v = ln.split('=', 1)
+            ks = k.strip()
+            vs = v.strip()
+            if ks in ('log_file_dir', 'ip_user_cache_save_dir', 'access_log_dir'):
+                vs = vs.replace(old_priv, new_priv)
+                out_lines.append('%s=%s' % (ks, vs))
+                continue
+            if ks in ('cert_file', 'key_file') and old_cert in vs:
+                vs = vs.replace(old_cert, new_cert)
+                out_lines.append('%s=%s' % (ks, vs))
+                continue
+        out_lines.append(ln)
+    body = '\n'.join(out_lines) + '\n'
+    tmp = p.with_name('.' + p.name + '.ren.%d' % os.getpid())
+    try:
+        tmp.write_text(body, encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp), str(p))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def cmd_inst(c, a):
-    act = getattr(a, 'action', None) or 'list'
+    act = (getattr(a, 'action', None) or 'list').lower()
     d = Path(c['inst_dir'])
-    if act == 'list':
-        head('多机场实例')
-        main_stem = Path(c['conf']).stem
+    main_stem = Path(c['conf']).stem
+
+    if act in ('list', 'ls'):
+        head('多机场实例一览')
+        main_p = Path(c['conf'])
+        if main_p.is_file():
+            m_nid = key_of(main_p, 'node_id', '-')
+            m_st = key_of(main_p, 'server_type', '-')
+            m_url = _url_host(key_of(main_p, 'webapi_url', ''))
+            m_port = port_of_service(c['service']) or det_port(c) or '-'
+            kv('默认主节点 (soco)', '#%s · %s · %s · 端口 %s · %s'
+               % (m_nid, m_st.upper(), fmt_svc_state(svc_state(c['service'])), m_port, m_url))
+            say('')
         rows = []
-        for p in sorted(d.glob('*.conf')):
+        for p in sorted(d.glob('*.conf')) if d.is_dir() else []:
             n = p.stem
             if n in ('soga', 'soco', main_stem):
                 continue
             sv = inst_service(c, n)
-            rows.append([n, key_of(p, 'node_id', '-'), key_of(p, 'server_type', '-'),
-                         svc_state(sv), out(['systemctl', 'show', sv, '-p', 'NRestarts', '--value']) or '-'])
+            st_raw = svc_state(sv)
+            pid = main_pid(sv)
+            port = port_of_service(sv)
+            _met, mem = _proc_metrics(pid)
+            restarts = out(['systemctl', 'show', sv, '-p', 'NRestarts', '--value']) or '0'
+            rows.append([
+                n,
+                key_of(p, 'node_id', '-'),
+                key_of(p, 'server_type', '-'),
+                fmt_svc_state(st_raw, colored=False),
+                ('%s(监听中)' % port) if port else '-',
+                mem,
+                restarts,
+                _url_host(key_of(p, 'webapi_url', '')),
+            ])
         if rows:
-            table(rows, ['实例', '节点ID', '协议', '状态', '重启'])
+            table(rows, ['实例名', '节点ID', '协议', '运行状态', '业务端口', '内存', '重启', '面板域名'])
+            say('')
+            kv('管理提示', 'soco inst status <名>（详情）｜ edit（改配置）｜ rename（改名）｜ probe（测握手）｜ remove（删）')
         else:
-            warn('还没有实例，用  so-console inst new（或在菜单输入 inst new）')
+            warn('还没有实例，运行 soco inst new（或菜单选 2 → 3）新增多机场实例')
         return 0
-    if act in ('new', 'deploy'):
-        head('新增实例')
+
+    if act in ('status', 'show', 'info'):
         name = getattr(a, 'name', None)
         if not name:
             if not sys.stdin.isatty():
-                bad('非交互模式必须给实例名：so-console inst new <名字> --node-id N --type T --url U --webapi-key K')
+                bad('非交互模式必须给实例名：soco inst status <实例名>')
                 return 2
-            name = ask('实例名', valid=r'[a-z0-9_]{2,16}',
+            name = _pick_inst_name(c, '查看详情')
+            if not name:
+                return 0
+        name, name_err = normalize_inst_name(name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
+            return 2
+        return _render_instance_status(c, name)
+
+    if act == 'users':
+        name = getattr(a, 'name', None)
+        if not name:
+            if not sys.stdin.isatty():
+                bad('非交互模式必须给实例名：soco inst users <实例名>')
+                return 2
+            name = _pick_inst_name(c, '核对用户数')
+            if not name:
+                return 0
+        return cmd_users(c, argparse.Namespace(target=name))
+
+    if act == 'probe':
+        name = getattr(a, 'name', None)
+        if not name:
+            if not sys.stdin.isatty():
+                bad('非交互模式必须给实例名：soco inst probe <实例名> [数量]')
+                return 2
+            name = _pick_inst_name(c, '测试握手')
+            if not name:
+                return 0
+        name, name_err = normalize_inst_name(name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
+            return 2
+        conf_p = d / ('%s.conf' % name)
+        if not conf_p.is_file():
+            bad('实例 %s 不存在（运行 soco inst list）' % name)
+            return 1
+        cnt = getattr(a, 'extra', None) or '3'
+        return cmd_probe(c, argparse.Namespace(count=cnt, idx=None, conf_path=str(conf_p)))
+
+    if act in ('new', 'deploy', 'add'):
+        head('新增多机场实例')
+        name = getattr(a, 'name', None)
+        if not name:
+            if not sys.stdin.isatty():
+                bad('非交互模式必须给实例名：soco inst new <名字> --node-id N --type T --url U --webapi-key K')
+                return 2
+            name = ask('新实例名（用于区分不同机场，如 jp1 / hk2）', valid=r'[a-z0-9_]{2,16}',
                        transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
-                       hint='小写字母/数字/_，2–16 位')
-        main_stem = Path(c['conf']).stem
+                       hint='小写字母/数字/_，2–16 位（不能是 soga/soco/main）')
         name, name_err = normalize_inst_name(name, main_stem=main_stem)
         if name_err:
             bad(name_err)
             return 2
         if (d / ('%s.conf' % name)).exists():
-            bad('实例 %s 已存在（先 inst remove 或换名字）' % name)
+            bad('实例 %s 已存在（要修改配置用 soco inst edit %s，或换个实例名）' % (name, name))
             return 1
         if getattr(a, 'node_id', None) and getattr(a, 'url', None):
             node_id, nerr = normalize_node_id(a.node_id)
@@ -3712,24 +4001,17 @@ def cmd_inst(c, a):
             node_id, stype, url, wkey, cert = wizard_target(c, existing_conf=None)
         lk = deploy_lock()
         if lk is None:
-            bad('另一个 so-console 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
+            bad('另一个 soco 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
             return 2
         try:
             if (d / ('%s.conf' % name)).exists():
-                bad('实例 %s 已存在（先 inst remove 或换名字）' % name)
+                bad('实例 %s 已存在（先 soco inst remove 或换名字）' % name)
                 return 1
             raw_arg_key = normalize_key(getattr(a, 'webapi_key', None) or '')
             wkey = normalize_key(wkey)
             key = raw_arg_key or wkey or secrets.token_hex(16)
             key_src = 'panel' if (raw_arg_key or wkey) else 'auto'
-            if not raw_arg_key and not wkey:
-                # 实例重跑同样不该换面板密钥：已有实例配置就沿用
-                inst_conf = Path(c['inst_dir']) / ('%s.conf' % name)
-                if inst_conf.is_file():
-                    old_k = key_of(inst_conf, 'webapi_key')
-                    if old_k:
-                        key, key_src = old_k, 'reuse'
-            soga_key, sk_src = reuse_or_new_soga_key(a, Path(c['inst_dir']) / ('%s.conf' % name))
+            soga_key, sk_src = reuse_or_new_soga_key(a, d / ('%s.conf' % name))
             if sk_src == 'reuse':
                 ok('沿用已有 soga_key（重跑不会换授权密钥）')
             return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
@@ -3738,34 +4020,182 @@ def cmd_inst(c, a):
                           log_level=getattr(a, 'log_level', None))
         finally:
             _release_lock(lk)
-    if act in ('start', 'stop', 'restart', 'log', 'remove', 'enable', 'disable'):
+
+    if act in ('edit', 'update', 'reconfig'):
+        head('修改多机场实例配置')
         name = getattr(a, 'name', None)
         if not name:
             if not sys.stdin.isatty():
-                bad('非交互模式必须给实例名：so-console inst %s <名字>' % act)
+                bad('非交互修改必须给实例名：soco inst edit <实例名> [--node-id N] [--url U] [--webapi-key K]')
                 return 2
-            name = ask('实例名', valid=r'[a-z0-9_]{2,16}',
-                       transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
-                       hint='小写字母/数字/_，2–16 位（例如 jp1）')
-        main_stem = Path(c['conf']).stem
+            name = _pick_inst_name(c, '修改配置')
+            if not name:
+                return 0
+        name, name_err = normalize_inst_name(name, main_stem=main_stem)
+        if name_err:
+            bad(name_err)
+            return 2
+        inst_conf = d / ('%s.conf' % name)
+        if not inst_conf.is_file():
+            bad('实例 %s 不存在（运行 soco inst list；新增请用 soco inst new %s）' % (name, name))
+            return 1
+        old_vals = parse_conf(inst_conf)
+        has_cli_override = any(getattr(a, k, None) for k in (
+            'node_id', 'stype', 'url', 'webapi_key', 'cert_mode', 'cert_domain',
+            'cert_dir', 'cert_file', 'cert_key', 'dns_provider', 'log_level'))
+        if has_cli_override:
+            node_id, nerr = normalize_node_id(getattr(a, 'node_id', None) or old_vals.get('node_id', ''))
+            if nerr:
+                bad('--node-id 非法：%s' % nerr)
+                return 2
+            url, uerr = normalize_url(getattr(a, 'url', None) or old_vals.get('webapi_url', ''))
+            if uerr:
+                bad('--url 非法：%s' % uerr)
+                return 2
+            stype = getattr(a, 'stype', None) or old_vals.get('server_type') or 'ss'
+            if getattr(a, 'cert_mode', None):
+                cert, cerr = cert_from_args(a, stype, c, validate=True)
+                if cerr:
+                    bad(cerr)
+                    return 2
+            elif old_vals.get('cert_file') and old_vals.get('key_file'):
+                cert = {'mode': 'file', 'domain': old_vals.get('cert_domain', ''),
+                        'cert_file': old_vals['cert_file'], 'key_file': old_vals['key_file'],
+                        'dns_provider': ''}
+            elif old_vals.get('cert_mode'):
+                cert = {'mode': old_vals['cert_mode'], 'domain': old_vals.get('cert_domain', ''),
+                        'cert_file': old_vals.get('cert_file', ''), 'key_file': old_vals.get('key_file', ''),
+                        'dns_provider': old_vals.get('dns_provider', '')}
+            else:
+                cert = None
+            wkey = ''
+        else:
+            if not sys.stdin.isatty():
+                bad('非交互修改请传至少一个参数（--node-id / --type / --url / --webapi-key / --log-level）')
+                return 2
+            node_id, stype, url, wkey, cert = wizard_target(c, existing_conf=inst_conf)
+        lk = deploy_lock()
+        if lk is None:
+            bad('另一个 soco 正在部署（%s），等它结束再试一次' % DEPLOY_LOCK)
+            return 2
+        try:
+            raw_arg_key = normalize_key(getattr(a, 'webapi_key', None) or '')
+            wkey = normalize_key(wkey)
+            key = raw_arg_key or wkey
+            key_src = 'panel' if key else ''
+            if not key and old_vals.get('webapi_key'):
+                key, key_src = old_vals['webapi_key'], 'reuse'
+                ok('沿用实例 %s 原有 webapi_key' % name)
+            if not key:
+                key, key_src = secrets.token_hex(16), 'auto'
+            soga_key, _sk_src = reuse_or_new_soga_key(a, inst_conf)
+            return deploy(c, node_id, stype, url, key, soga_key=soga_key, cert=cert, name=name,
+                          dry=getattr(a, 'dry_run', False),
+                          probe_after=not getattr(a, 'no_probe', False), key_src=key_src,
+                          log_level=getattr(a, 'log_level', None))
+        finally:
+            _release_lock(lk)
+
+    if act in ('rename', 'mv'):
+        head('重命名多机场实例')
+        old_name = getattr(a, 'name', None)
+        new_name = getattr(a, 'extra', None)
+        if not old_name:
+            if not sys.stdin.isatty():
+                bad('非交互重命名用法：soco inst rename <旧实例名> <新实例名>')
+                return 2
+            old_name = _pick_inst_name(c, '重命名')
+            if not old_name:
+                return 0
+        old_name, oerr = normalize_inst_name(old_name, main_stem=main_stem)
+        if oerr:
+            bad(oerr)
+            return 2
+        old_conf = d / ('%s.conf' % old_name)
+        if not old_conf.is_file():
+            bad('实例 %s 不存在（运行 soco inst list）' % old_name)
+            return 1
+        if not new_name:
+            if not sys.stdin.isatty():
+                bad('非交互重命名必须提供新实例名：soco inst rename %s <新实例名>' % old_name)
+                return 2
+            new_name = ask('新实例名（当前：%s）' % old_name, valid=r'[a-z0-9_]{2,16}',
+                           transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
+                           hint='小写字母/数字/_，2–16 位（不能是保留名或已有实例名）')
+        new_name, nerr = normalize_inst_name(new_name, main_stem=main_stem)
+        if nerr:
+            bad(nerr)
+            return 2
+        if new_name == old_name:
+            warn('新旧实例名相同（%s），未做改动' % old_name)
+            return 0
+        new_conf = d / ('%s.conf' % new_name)
+        if new_conf.exists():
+            bad('目标实例 %s 已存在，请换一个名称' % new_name)
+            return 1
+        lk = deploy_lock()
+        if lk is None:
+            bad('另一个 soco 操作正在执行（%s），等它结束再试一次' % DEPLOY_LOCK)
+            return 2
+        try:
+            old_sv = inst_service(c, old_name)
+            new_sv = inst_service(c, new_name)
+            was_active = svc_state(old_sv) == 'active'
+            sh(['systemctl', 'disable', '--now', old_sv])
+            os.replace(str(old_conf), str(new_conf))
+            old_priv = d / 'instances' / old_name
+            new_priv = d / 'instances' / new_name
+            if old_priv.is_dir() and not new_priv.exists():
+                shutil.move(str(old_priv), str(new_priv))
+            old_cert = Path(c['bin_dir']) / 'cert' / old_name
+            new_cert = Path(c['bin_dir']) / 'cert' / new_name
+            if old_cert.is_dir() and not new_cert.exists():
+                shutil.move(str(old_cert), str(new_cert))
+            _rewrite_inst_conf_paths(new_conf, old_name, new_name, c['inst_dir'], c['bin_dir'])
+            sh(['systemctl', 'daemon-reload'])
+            if was_active:
+                for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
+                    sh(['systemctl', 'start', dep_u])
+                sh(['systemctl', 'enable', '--now', new_sv])
+            ok('已重命名实例：%s → %s（服务状态：%s）' % (old_name, new_name, fmt_svc_state(svc_state(new_sv))))
+        finally:
+            _release_lock(lk)
+        return cmd_inst(c, argparse.Namespace(action='list'))
+
+    if act in ('start', 'stop', 'restart', 'log', 'logs', 'remove', 'rm', 'del', 'enable', 'disable'):
+        if act == 'logs':
+            act = 'log'
+        if act in ('rm', 'del'):
+            act = 'remove'
+        name = getattr(a, 'name', None)
+        if not name:
+            if not sys.stdin.isatty():
+                bad('非交互模式必须给实例名：soco inst %s <名字>' % act)
+                return 2
+            act_cn_pick = {'start': '启动', 'stop': '停止', 'restart': '重启',
+                           'log': '查看日志', 'remove': '删除', 'enable': '设为开机自启',
+                           'disable': '取消开机自启'}.get(act, act)
+            name = _pick_inst_name(c, act_cn_pick)
+            if not name:
+                return 0
         name, name_err = normalize_inst_name(name, main_stem=main_stem)
         if name_err:
             bad(name_err)
             return 2
         sv = inst_service(c, name)
         if not (d / ('%s.conf' % name)).exists() and act not in ('enable', 'disable'):
-            bad('实例 %s 不存在（so-console inst list）' % name)
+            bad('实例 %s 不存在（运行 soco inst list）' % name)
             return 1
         if act == 'log':
-            head('实例日志 %s' % name)
-            say(sh(['journalctl', '-u', sv, '-n', '80', '-o', 'cat'])[1].rstrip())
-            return 0
+            lines_n = getattr(a, 'extra', None) or '80'
+            return cmd_logs(c, argparse.Namespace(unit=sv, lines=lines_n))
         if act == 'remove':
             yes = getattr(a, 'yes', False)
             if not yes and not sys.stdin.isatty():
-                bad('非交互删除要显式确认：so-console inst remove %s --yes' % name)
+                bad('非交互删除要显式确认：soco inst remove %s --yes' % name)
                 return 2
-            if not yes and not confirm('确认删除实例 %s（停服 + 删配置）？' % name):
+            if not yes and not confirm('确认删除实例 %s（停服 + 删除配置与私有目录）？' % name):
+                warn('已取消删除')
                 return 0
             lk = deploy_lock()
             if lk is None:
@@ -3777,7 +4207,7 @@ def cmd_inst(c, a):
                 shutil.rmtree(Path(c['inst_dir']) / 'instances' / name, ignore_errors=True)  # 实例私有日志目录
                 shutil.rmtree(Path(c['bin_dir']) / 'cert' / name, ignore_errors=True)        # 实例私有自签证书目录
                 sh(['systemctl', 'daemon-reload'])
-                ok('已删除 %s' % name)
+                ok('已彻底删除实例 %s' % name)
             finally:
                 _release_lock(lk)
         else:
@@ -3790,23 +4220,30 @@ def cmd_inst(c, a):
                     for dep_u in ('soco-licence-sink', 'soco-sink-redirect'):
                         sh(['systemctl', 'start', dep_u])
                 sh(['systemctl', act, sv])
-                ok('%s %s → %s' % (act, name, svc_state(sv)))
+                act_cn = {'start': '启动', 'stop': '停止', 'restart': '重启',
+                          'enable': '已设为开机自启', 'disable': '已取消开机自启'}.get(act, act)
+                ok('%s %s → %s' % (act_cn, name, fmt_svc_state(svc_state(sv))))
             finally:
                 _release_lock(lk)
         return cmd_inst(c, argparse.Namespace(action='list'))
-    bad('用法：inst list|new|start|stop|restart|log|remove')
+
+    bad('用法：soco inst list|status|new|edit|rename|start|stop|restart|log|users|probe|remove')
     return 2
 
 
 def cmd_logs(c, a):
     unit = getattr(a, 'unit', None) or c['service']
     lines = getattr(a, 'lines', None)
-    # 直觉问题：`so-console logs 20` 应该是「最后 20 行」，不是「unit 叫 20」。
-    # 只有一个纯数字参数时按行数处理；`logs soco-watchdog 40` 才是「unit + 行数」。
+    # 直觉问题：`soco logs 20` 应该是「最后 20 行」，不是「unit 叫 20」。
+    # 只有一个纯数字参数时按行数处理；`soco logs jp1 40` 自动识别为实例 soco@jp1！
     if unit.isdigit() and not lines:
         unit, lines = c['service'], unit
     if unit in ('main', c['service']):
         unit = c['service']
+    elif '@' not in unit and unit not in ('soco-watchdog', 'soco-licence-sink', 'soco-sink-redirect',
+                                          'soco-routes-guard', 'soga'):
+        if (Path(c['inst_dir']) / ('%s.conf' % unit)).is_file():
+            unit = inst_service(c, unit)
     n = lines or 100
     try:
         n = int(n)
@@ -3818,7 +4255,7 @@ def cmd_logs(c, a):
         return 2
     load_state = (out(['systemctl', 'show', unit, '-p', 'LoadState', '--value']) or '').strip()
     if load_state in ('not-found', 'masked', ''):
-        bad('没有这个单元：%s（不加参数就是主服务 %s）' % (unit, c['service']))
+        bad('没有这个单元：%s（不加参数即查看主服务 %s）' % (unit, c['service']))
         return 1
     head('日志 %s（最后 %d 行）' % (unit, n))
     say(sh(['journalctl', '-u', unit, '-n', str(n), '-o', 'cat'])[1].rstrip() or '(空)')
@@ -3920,7 +4357,7 @@ def cmd_rollback(c, a):
             return 1
         if not sys.stdin.isatty():
             # 管道 / 脚本里没有「选择 #」这一步可交互；不给 --file 就会一直等 stdin（实测会挂到超时）
-            bad('非交互回滚要指定文件：so-console rollback --file <备份文件>')
+            bad('非交互回滚要指定文件：soco rollback --file <备份文件>')
             return 2
         rows = [[i + 1, p.name, '%d KB' % (p.stat().st_size // 1024)] for i, p in enumerate(cands)]
         table(rows, ['#', '备份', '大小'])
@@ -3936,7 +4373,7 @@ def cmd_rollback(c, a):
         pick = cands[n - 1]
     if not getattr(a, 'yes', False):
         if not sys.stdin.isatty():
-            bad('非交互回滚要显式确认：so-console rollback --file <备份> --yes')
+            bad('非交互回滚要显式确认：soco rollback --file <备份> --yes')
             return 2
         if not confirm('确认用 %s 覆盖当前 %s 与配置目录？' % (pick.name, c['bin_dir'])):
             return 0
@@ -3982,7 +4419,7 @@ def cmd_rollback(c, a):
         if not soco_m or soco_m[0].size < 1_000_000:
             bad('这不是一份完整的 so 备份：%s（%s 字节）；拒绝覆盖'
                 % ('缺 soco' if not soco_m else 'soco 只有 %d' % soco_m[0].size, want_soco))
-            warn('要恢复就先用 so-console backup 生成备份，别手工塞 tar（或 --file 指向错文件了）')
+            warn('要恢复就先用 soco backup 生成备份，别手工塞 tar（或 --file 指向错文件了）')
             return 4
 
         # 先停 watchdog，再停主服务与全部运行中的多实例，避免解包途中被 watchdog 拉起或因占用触发 ETXTBSY
@@ -4047,8 +4484,8 @@ def cmd_rollback(c, a):
         # 回滚后同样要等端口就绪：以前 start 完立刻打状态，用户看到 DOWN 以为回滚失败
         st = svc_state(c['service'])
         if st != 'active':
-            warn('已恢复 %s，但服务状态是 %s（没在跑）；so-console logs %s 40 看原因'
-                 % (pick.name, st, c['service']))
+            warn('已恢复 %s，但服务状态是 %s（没在跑）；执行 soco logs %s 40 看原因'
+                 % (pick.name, fmt_svc_state(st, colored=False), c['service']))
             return cmd_status(c, a)
         port = ''
         for _ in range(24):
@@ -4059,7 +4496,7 @@ def cmd_rollback(c, a):
         if port and port_listening(port):
             ok('已恢复 %s（:%s 已就绪）' % (pick.name, port))
         else:
-            warn('已恢复 %s，但 :%s 还没监听；稍后 so-console status / logs 看一眼' % (pick.name, port or '-'))
+            warn('已恢复 %s，但 :%s 还没监听；稍后执行 soco status / soco logs 看一眼' % (pick.name, port or '-'))
         return cmd_status(c, a)
     finally:
         _release_lock(lk)
@@ -4080,14 +4517,14 @@ def cmd_verify(c, _a):
             fails += 1
     mlibs = libsoco_missing_libs(bd / 'libsoco.so')
     if mlibs:
-        bad('libsoco.so 缺运行库：%s（跑 so-console install 可自动补齐）' % ', '.join(mlibs))
+        bad('libsoco.so 缺运行库：%s（执行 soco install 可自动补齐）' % ', '.join(mlibs))
         fails += 1
     elif (bd / 'libsoco.so').is_file():
         ok('libsoco.so 动态库依赖完整')
     if ps:
         ok('握手探测脚本 %s' % ps)
     else:
-        bad('握手探测脚本缺失（so-console install 会从项目 _ops/ 拷）')
+        bad('握手探测脚本缺失（soco install 会从项目 _ops/ 拷）')
         fails += 1
     u = Path('/etc/systemd/system/%s.service' % c['service'])
     if u.is_file():
@@ -4095,7 +4532,7 @@ def cmd_verify(c, _a):
             if ln.startswith(('ExecStart', 'Environment')):
                 kv('unit', ln[:60])
     else:
-        bad('unit 不存在：%s（so-console install）' % u)
+        bad('unit 不存在：%s（执行 soco install）' % u)
         fails += 1
     pid = main_pid(c['service'])
     loaded = pid not in ('', '0') and 'libsoco' in out(['cat', '/proc/%s/maps' % pid])
@@ -4103,13 +4540,13 @@ def cmd_verify(c, _a):
         ok('适配层（LD_PRELOAD libsoco.so）已加载')
     else:
         bad('适配层（LD_PRELOAD libsoco.so）未加载%s'
-            % ('' if pid not in ('', '0') else '（主服务没在跑：so-console service start）'))
+            % ('' if pid not in ('', '0') else '（主服务没在跑：执行 soco start）'))
         fails += 1
     return 1 if fails else 0
 
 
 def cmd_doctor(c, _a):
-    head('全量自检')
+    head('全量自检（主节点）')
     bd = Path(c['bin_dir'])
     miss, _extra, _diff = conf_check(c, quiet=True)
     mlibs = libsoco_missing_libs(bd / 'libsoco.so')
@@ -4118,46 +4555,46 @@ def cmd_doctor(c, _a):
     rows = [
         ('二进制 soco', (bd / 'soco').is_file(), '按 DEPLOY §2 放置'),
         ('适配层 libsoco.so', (bd / 'libsoco.so').is_file() and not mlibs,
-         ('缺动态库 %s → so-console install' % ', '.join(mlibs)) if mlibs else '按 DEPLOY §2 放置'),
-        ('节点配置', Path(c['conf']).is_file(), 'so-console install'),
-        ('配置与原版模板一致', not miss, 'so-console install（conf check 看差异）'),
+         ('缺动态库 %s → soco install' % ', '.join(mlibs)) if mlibs else '按 DEPLOY §2 放置'),
+        ('节点配置', Path(c['conf']).is_file(), 'soco install'),
+        ('配置与原版模板一致', not miss, 'soco install（soco conf check 看差异）'),
         ('配置 log_level（info/error）', level_of(c['conf']) in LOG_LEVELS,
-         'so-console install --log-level info|error'),
-        ('主服务 active', svc_state(c['service']) == 'active', 'so-console service start'),
-        ('业务端口监听', bool(dport) and port_listening(dport), '看配置/日志'),
-        ('sink active', svc_state('soco-licence-sink') == 'active', 'so-console install'),
-        ('sink 38443', port_listening('38443', proto='tcp'), 'so-console install'),
-        ('nft dnat', nft_redir_ok(), 'so-console install'),
+         'soco install --log-level info|error'),
+        ('主服务运行中', svc_state(c['service']) == 'active', 'soco start'),
+        ('业务端口监听中', bool(dport) and port_listening(dport), '看配置 / soco logs'),
+        ('授权拦截服务 (sink) 运行中', svc_state('soco-licence-sink') == 'active', 'soco install'),
+        ('授权拦截端口 :38443 监听', port_listening('38443', proto='tcp'), 'soco install'),
+        ('本地转发规则 (nft dnat)', nft_redir_ok(), 'soco install'),
         # 守卫没起来时 nfu 一重生成 routes.toml，TW 分流就被冲掉且不报错 —— 值得进自检
-        ('routes 守卫 active', svc_state('soco-routes-guard.path') == 'active',
-         'so-console install'),
-        ('hosts 授权域名', hosts_has_all(read_hosts(), LICENCE_HOSTS), 'so-console install'),
-        ('10 分钟无 key 错误', jlog.count('soga key') == 0, 'so-console gate'),
-        ('10 分钟无认证失败', jlog.count('auth failed') == 0, '查面板 key'),
-        ('适配层已加载', 'libsoco' in out(['cat', '/proc/%s/maps' % (main_pid(c['service']) or '0')]),
-         'so-console install'),
-        ('握手客户端 sing-box-probe', probe_client(c) is not None, 'so-console install 自动补装'),
-        ('面板接口可达', panel_users(c) is not None, '查 webapi_url / webapi_key / 网络'),
+        ('流媒体路由守卫运行中', svc_state('soco-routes-guard.path') == 'active',
+         'soco install'),
+        ('hosts 授权域名已拦截', hosts_has_all(read_hosts(), LICENCE_HOSTS), 'soco install'),
+        ('近 10 分钟无授权异常', jlog.count('soga key') == 0, 'soco gate'),
+        ('近 10 分钟无认证失败', jlog.count('auth failed') == 0, '核对面板 webapi_key'),
+        ('适配层已加载进内存', 'libsoco' in out(['cat', '/proc/%s/maps' % (main_pid(c['service']) or '0')]),
+         'soco install'),
+        ('握手客户端 sing-box-probe', probe_client(c) is not None, 'soco install 自动补装'),
+        ('面板接口可达', panel_users(c) is not None, '检查 webapi_url / webapi_key / 网络'),
     ]
     fails = 0
     for name, good, hint in rows:
-        print('  %s %-26s %s' % (col(G, '✔') if good else col(R, '✘'), name, '' if good else col(D, hint)))
+        print('  %s %s %s' % (col(G, '✔') if good else col(R, '✘'), _pad(name, 28), '' if good else col(D, hint)))
         fails += 0 if good else 1
     unum, usrc = last_user_num(c['service'], with_src=True, conf_path=c['conf'])
     if unum == '-':
         warn('本地人数：%s' % usrc)
     elif usrc.endswith('（实时）'):
-        kv('本地用户数', '%s（实时）' % unum)
+        kv('本地用户数', '%s 人（实时）' % unum)
     else:
-        kv('本地用户数', '%s（历史快照，仅供参考）' % unum)
+        kv('本地用户数', '%s 人（历史快照，仅供参考）' % unum)
     say('')
-    (ok if not fails else bad)('结论：%s' % ('全部通过' if not fails else '%d 项需要处理' % fails))
+    (ok if not fails else bad)('自检结论：%s' % ('全部通过' if not fails else '%d 项需要处理' % fails))
     return 0 if not fails else 1
 
 
 def cmd_version(c, _a):
-    print('so-console %s  (%s, python %s)' % (VERSION, c['arch'] or arch(),
-                                              sys.version.split()[0]))
+    print('soco %s  (%s, python %s)' % (VERSION, c['arch'] or arch(),
+                                        sys.version.split()[0]))
     return 0
 
 
@@ -4259,7 +4696,7 @@ def cmd_uninstall(c, a):
     kv('hosts / nft', '清理 4 条授权域名 + 本项目建的 nft 链（不删整张 ip nat 表）')
     if not yes:
         if not sys.stdin.isatty():
-            bad('非交互卸载要显式确认：so-console uninstall --yes [--purge]')
+            bad('非交互卸载要显式确认：soco uninstall --yes [--purge]')
             return 2
         if not confirm('确认卸载（服务会停、目录会删）？'):
             return 0
@@ -4321,8 +4758,8 @@ def cmd_uninstall(c, a):
         for f in ('/var/log/soco-watchdog.log', '/var/log/soco-watchdog.log.1',
                   '/var/log/soco-routes-guard.log', '/var/tmp/soco-watchdog-sbox.err',
                   '/var/lock/soco-routes-guard.lock',
-                  '/usr/local/bin/so-console', '/usr/bin/so-console', '/usr/bin/soco', '/usr/bin/soga',
-                  '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
+                  '/usr/local/bin/soco', '/usr/bin/soco', '/usr/local/bin/so-console', '/usr/bin/so-console',
+                  '/usr/bin/soga', '/usr/bin/soco-uninstall', '/usr/bin/soco-verify', '/usr/bin/soco-multi'):
             try:
                 Path(f).unlink(missing_ok=True)
             except OSError:
@@ -4366,12 +4803,15 @@ def cmd_uninstall(c, a):
 
 def cmd_paths(c, _a):
     head('真实路径')
-    for k in ('pkg', 'bin_dir', 'conf', 'inst_dir'):
-        kv(k, c[k])
-    kv('console.conf', str(CFG))
-    kv('全局命令', shutil.which('so-console') or '/usr/local/bin/so-console（未软链）')
-    kv('业务端口', det_port(c) or '-')
-    kv('架构', c['arch'] or arch())
+    kv('项目目录 (pkg)', c['pkg'])
+    kv('程序目录 (bin_dir)', c['bin_dir'])
+    kv('主配置文件 (conf)', c['conf'])
+    kv('多机场配置目录 (inst_dir)', c['inst_dir'])
+    kv('控制台配置 (console.conf)', str(CFG))
+    kv('全局主命令 (soco)', shutil.which('soco') or '/usr/local/bin/soco（未软链）')
+    kv('兼容别名 (so-console)', shutil.which('so-console') or '/usr/local/bin/so-console（未软链）')
+    kv('主业务端口', det_port(c) or '-')
+    kv('系统架构', c['arch'] or arch())
     return 0
 
 
@@ -4391,11 +4831,11 @@ def conf_check(c, path=None, quiet=False):
     kv('配置文件', str(path) + ('' if path.is_file() else '  （不存在）'))
     kv('模板键数 / 当前键数', '%d / %d' % (len(tmpl), len(keys)))
     if not path.is_file():
-        bad('配置不存在，先跑 so-console install')
+        bad('配置不存在，先执行 soco install')
         return missing, extra, diff
     if missing:
         bad('缺少 %d 个原版键：%s' % (len(missing), ', '.join(missing)))
-        warn('重跑 so-console install 会按原版模板补齐（客户已有值保留）')
+        warn('重跑 soco install 会按原版模板补齐（客户已有值保留）')
     else:
         ok('原版模板 %d 个键全部具备，结构与原版一致' % len(tmpl))
     if extra:
@@ -4492,7 +4932,7 @@ def cmd_reality(c, a):
     raw_p = normalize_path(getattr(a, 'path', None) or '')
     conf_path = Path(raw_p or c['conf'])
     if not conf_path.is_file():
-        bad('配置文件不存在：%s（先执行 so-console install，或用 so-console reality gen 生成新密钥）' % conf_path)
+        bad('配置文件不存在：%s（先执行 soco install，或用 soco reality gen 生成新密钥）' % conf_path)
         return 1
     stype = key_of(conf_path, 'server_type', '')
     kv('配置文件', str(conf_path))
@@ -4512,27 +4952,27 @@ def cmd_reality(c, a):
 
 # ══════════════════════════════════════════════════════════════ menu
 MENU = [
-    ('deploy', [
-        ('1', 'install', '部署 / 修复本机节点（向导：ID / 协议 / 面板 / 安全模式）'),
-        ('2', 'inst', '多机场：部署 / 查看 / 启停 / 删除实例'),
+    ('部署', [
+        ('1', 'install', '部署 / 修复主节点（向导：ID / 协议 / 面板 / 安全模式）'),
+        ('2', 'inst', '多机场管理（一览 / 单实例状态 / 新增 / 修改 / 改名 / 启停 / 删除）'),
     ]),
     ('运维', [
-        ('3', 'status', '状态总览（服务 / 端口 / 人数 / 闸门 / 分流）'),
-        ('4', 'service', '启动 / 停止 / 重启'),
-        ('5', 'logs', '日志（默认主服务最后 100 行）'),
-        ('6', 'users', '本地 vs 面板用户数'),
+        ('3', 'status', '主节点状态总览（默认 soco：服务 / 端口 / 人数 / 分流 / 守护）'),
+        ('4', 'service', '主服务启停 / 重启 / 开机自启'),
+        ('5', 'logs', '查看日志（默认主服务最后 100 行，支持实例名）'),
+        ('6', 'users', '本地 vs 面板用户数对照'),
     ]),
     ('验证', [
-        ('7', 'probe', '真实握手（3 / N / all，实时输出）'),
+        ('7', 'probe', '真实握手验证（3 / N / all，实时输出）'),
         ('8', 'gate', '600 秒闸门自检'),
-        ('9', 'doctor', '全量自检'),
-        ('10', 'verify', '指纹 / 适配层 / 单元'),
+        ('9', 'doctor', '全量 17 项自检'),
+        ('10', 'verify', '程序指纹 / 适配层 / 服务单元校验'),
     ]),
     ('数据', [
         ('11', 'routes', '流媒体分流（一键配置 / 切换地区 / UUID / 校验 / 停用）'),
         ('12', 'backup', '备份（二进制 + 配置）'),
         ('13', 'rollback', '从备份回滚'),
-        ('14', 'paths', '真实路径'),
+        ('14', 'paths', '真实文件路径与全局命令'),
         ('15', 'conf', '配置一致性（对比原版 soga 模板）'),
         ('16', 'reality', 'VLESS REALITY 工具（查看面板下发参数 / 生成私钥·公钥·Short ID）'),
     ]),
@@ -4556,7 +4996,7 @@ def flush_stdin():
 
 
 def parse_menu_input(raw):
-    """解析主菜单输入：清理控制字符与 ANSI 转义、剥离误贴的 so-console 前缀、精确匹配编号。
+    """解析主菜单输入：清理控制字符与 ANSI 转义、剥离误贴的 soco/so-console 前缀、精确匹配编号。
 
     返回 (action, argv)：
       - ('', [])          空输入
@@ -4564,7 +5004,7 @@ def parse_menu_input(raw):
       - ('__help__', [])  ? / h / help
       - (cmd_name, argv)  编号精确匹配（支持 `4 restart` / `7 all` 等编号+参数）或命令名
     """
-    cleaned = re.sub(r'\x1b\[[0-9;]*[A-Za-z~]', '', str(raw or ''))
+    cleaned = re.sub(r'\x1b\[[0-9;?]*[A-Za-z~]', '', str(raw or ''))
     cleaned = ''.join(ch for ch in cleaned if ch.isprintable()).strip()
     if not cleaned:
         return '', []
@@ -4574,8 +5014,8 @@ def parse_menu_input(raw):
     if low in ('?', 'h', 'help'):
         return '__help__', []
     parts = cleaned.split()
-    # 容错：用户在 so> 里直接粘贴了 `so-console status` 时自动剥掉前缀
-    if len(parts) >= 2 and parts[0].lower() in ('so-console', 'so'):
+    # 容错：用户在 soco> 里直接粘贴了 `soco status` 或 `so-console status` 时自动剥掉前缀
+    if len(parts) >= 2 and parts[0].lower() in ('soco', 'so-console', 'so', 'soga'):
         parts = parts[1:]
     head_tok = parts[0]
     rest = parts[1:]
@@ -4628,43 +5068,74 @@ def _list_inst_names(c):
 def _pick_inst_name(c, action_label):
     names = _list_inst_names(c)
     if not names:
-        warn('当前还没有多机场实例，请先选择「2 new」新增实例')
+        warn('当前还没有多机场实例，请先选择「3 new」新增实例')
         return None
-    items = [(str(i + 1), n, '%s（%s）' % (n, svc_state(inst_service(c, n))))
-             for i, n in enumerate(names)]
-    return ask_submenu('选择要 %s 的实例' % action_label, items, default='1')
+    d = Path(c['inst_dir'])
+    items = []
+    for i, n in enumerate(names):
+        p = d / ('%s.conf' % n)
+        sv = inst_service(c, n)
+        nid = key_of(p, 'node_id', '-')
+        st_type = key_of(p, 'server_type', '-')
+        st_cn = fmt_svc_state(svc_state(sv), colored=False)
+        port = port_of_service(sv)
+        port_s = (' · :%s' % port) if port else ''
+        items.append((str(i + 1), n, '%s（#%s · %s · %s%s）' % (n, nid, st_type, st_cn, port_s)))
+    return ask_submenu('选择要「%s」的机场实例' % action_label, items, default='1')
 
 
 def submenu_service(c):
     svc = c['service']
     cur = svc_state(svc)
-    pick = ask_submenu('服务管理  %s（当前：%s）' % (svc, cur), [
+    pick = ask_submenu('主服务管理  %s（当前：%s）' % (svc, fmt_svc_state(cur, colored=False)), [
         ('1', 'start',   'start   启动主服务'),
         ('2', 'stop',    'stop    停止主服务'),
         ('3', 'restart', 'restart 重启主服务'),
-        ('4', 'status',  'status  查看详细状态'),
+        ('4', 'status',  'status  查看主服务详细状态'),
+        ('5', 'enable',  'enable  开启开机自启'),
+        ('6', 'disable', 'disable 取消开机自启'),
     ], default='3' if cur == 'active' else '1')
     return [pick] if pick else None
 
 
 def submenu_inst(c):
     names = _list_inst_names(c)
-    summary = ('现有 %d 个：%s' % (len(names), ', '.join(names))) if names else '当前暂无实例'
+    summary = ('现有 %d 个：%s' % (len(names), ', '.join(names))) if names else '当前暂无额外实例'
     pick = ask_submenu('多机场实例管理（%s）' % summary, [
-        ('1', 'list',    'list    查看所有实例及状态'),
-        ('2', 'new',     'new     新增一个多机场实例（进入向导）'),
-        ('3', 'start',   'start   启动指定实例'),
-        ('4', 'stop',    'stop    停止指定实例'),
-        ('5', 'restart', 'restart 重启指定实例'),
-        ('6', 'log',     'log     查看指定实例日志'),
-        ('7', 'remove',  'remove  删除指定实例'),
-    ], default='1' if names else '2')
+        ('1',  'list',    'list    查看全部多机场实例一览表（节点/协议/状态/端口/内存/面板）'),
+        ('2',  'status',  'status  查看单个实例详细状态（端口/用户数/资源/日志计数）'),
+        ('3',  'new',     'new     新增一个多机场实例（部署向导）'),
+        ('4',  'edit',    'edit    修改指定实例配置（改节点/协议/面板/密钥/证书并重启）'),
+        ('5',  'rename',  'rename  重命名指定实例（同步迁移配置/日志/证书目录）'),
+        ('6',  'start',   'start   启动指定实例'),
+        ('7',  'stop',    'stop    停止指定实例'),
+        ('8',  'restart', 'restart 重启指定实例'),
+        ('9',  'log',     'log     查看指定实例日志'),
+        ('10', 'users',   'users   核对指定实例本地 vs 面板用户数'),
+        ('11', 'probe',   'probe   测试指定实例真实握手'),
+        ('12', 'remove',  'remove  删除指定实例（停服 + 删配置与私有目录）'),
+    ], default='1' if names else '3')
     if not pick:
         return None
     if pick in ('list', 'new'):
         return [pick]
-    target = _pick_inst_name(c, pick)
-    return [pick, target] if target else None
+    act_cn = {'status': '查看详情', 'edit': '修改配置', 'rename': '重命名',
+              'start': '启动', 'stop': '停止', 'restart': '重启',
+              'log': '查看日志', 'users': '核对用户数', 'probe': '测试握手',
+              'remove': '删除'}.get(pick, pick)
+    target = _pick_inst_name(c, act_cn)
+    if not target:
+        return None
+    if pick == 'rename':
+        new_n = ask('请输入新的实例名（当前：%s）' % target, valid=r'[a-z0-9_]{2,16}',
+                    transform=lambda s: re.sub(r'\s+', '', clean_input(s)).lower(),
+                    hint='小写字母/数字/_，2–16 位（不能是保留名）')
+        return ['rename', target, new_n]
+    if pick == 'probe':
+        cnt = ask('抽检用户数量（正整数或 all）', default='3', valid=r'(?:[1-9]\d*|all)',
+                  hint='请输入正整数或 all')
+        return ['probe', target, cnt]
+    return [pick, target]
 
 
 def submenu_logs(c):
@@ -4812,40 +5283,42 @@ SUBMENU_HANDLERS = {
 
 
 def _menu_status_line(c):
-    """快速构造主菜单顶部的简要状态行（纯本地读配置，Linux 下才查 systemctl）。"""
+    """快速构造主菜单顶部的中文简要状态行（纯本地读配置，Linux 下才查 systemctl）。"""
     conf = Path(c.get('conf') or DEF['conf'])
     nid = key_of(conf, 'node_id') if conf.is_file() else ''
     st_type = key_of(conf, 'server_type') if conf.is_file() else ''
-    node_str = ('#%s (%s)' % (nid, st_type or '-')) if nid else '未配置'
-    svc_str = svc_state(c.get('service') or 'soco') if shutil.which('systemctl') else '-'
-    return '节点: %s   服务: %s' % (node_str, svc_str)
+    node_str = ('#%s (%s)' % (nid, (st_type or '-').upper())) if nid else '未配置'
+    svc_str = fmt_svc_state(svc_state(c.get('service') or 'soco'), colored=False) if shutil.which('systemctl') else '-'
+    inst_cnt = len(_list_inst_names(c)) if c.get('inst_dir') else 0
+    inst_str = (' · 多机场实例: %d 个' % inst_cnt) if inst_cnt else ''
+    return '主节点: %s · 服务: %s%s' % (node_str, svc_str, inst_str)
 
 
 def interactive(c):
     while True:
         print()
         print(col(B, '╭' + '─' * 61))
-        print(col(B, '│ so-console %s   %-12s %-22s' % (VERSION, c['arch'] or arch(),
-                                                       time.strftime('%F %T'))))
+        print(col(B, '│ soco %s   %-12s %-22s' % (VERSION, c['arch'] or arch(),
+                                                 time.strftime('%F %T'))))
         print(col(D, '│ %s' % _menu_status_line(c)))
         print(col(B, '╰' + '─' * 61))
         for group, items in MENU:
-            print('  ' + col(D, '── %s %s' % (group, '─' * (38 - len(group)))))
+            print('  ' + col(D, '── %s %s' % (group, '─' * (38 - _w(group)))))
             for num, name, desc in items:
                 print('   %s %s %s' % (col(B, num.rjust(2)), col(B, name.ljust(9)), desc))
         print('    0 %s %s' % (col(B, 'quit'.ljust(9)), '退出控制台（支持 0 / q / exit / Ctrl+C）'))
         # 每次读取菜单选项前清掉终端残留按键，彻底杜绝耗时阶段误按 1 与下次 1 拼成 11 routes
         flush_stdin()
         header = '\n  %s 请选择编号（1–%d）或直接输入命令 %s' % (
-            col(B, '▸'), len(MENU_BY_NUM), col(D, '（0 / q 退出，? 帮助）'))
+            col(B, '▸'), len(MENU_BY_NUM), col(D, '（如 status / restart / inst / help；0 或 q 退出）'))
         try:
-            sel = _read_line(header, input_prefix='  so> ')
+            sel = _read_line(header, input_prefix='  soco> ')
         except Cancelled:
-            ok('已退出 so-console（随时执行 so-console 重新进入）')
+            ok('已退出 soco 控制台（随时输入 soco 重新进入，输入 soco help 查看快捷命令）')
             return 0
         name, argv = parse_menu_input(sel)
         if name == '__quit__':
-            ok('已退出 so-console（随时执行 so-console 重新进入）')
+            ok('已退出 soco 控制台（随时输入 soco 重新进入，输入 soco help 查看快捷命令）')
             return 0
         if name == '__help__':
             print(USAGE)
@@ -4876,16 +5349,16 @@ def interactive(c):
                 nxt = clean_input(_read_line('\n  %s' % col(D, '按回车返回主菜单（输入 q / 0 退出）'),
                                              input_prefix='  > ')).lower()
             except Cancelled:
-                ok('已退出 so-console（随时执行 so-console 重新进入）')
+                ok('已退出 soco 控制台（随时输入 soco 重新进入）')
                 return 0
             if nxt in ('0', 'q', 'quit', 'exit'):
-                ok('已退出 so-console（随时执行 so-console 重新进入）')
+                ok('已退出 soco 控制台（随时输入 soco 重新进入）')
                 return 0
 
 
 # ══════════════════════════════════════════════════════════════ cli
 def build_parser():
-    p = argparse.ArgumentParser(prog='so-console', add_help=False, description=__doc__,
+    p = argparse.ArgumentParser(prog='soco', add_help=False, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd')
 
@@ -4911,6 +5384,7 @@ def build_parser():
     pn = sub.add_parser('inst', add_help=False)
     pn.add_argument('action', nargs='?', default='list')
     pn.add_argument('name', nargs='?')
+    pn.add_argument('extra', nargs='?')
     pn.add_argument('--node-id')
     pn.add_argument('--type', dest='stype',
                     choices=['ss', 'vless', 'vmess', 'trojan', 'anytls', 'hysteria'])
@@ -4928,11 +5402,11 @@ def build_parser():
     pn.add_argument('--dry-run', action='store_true')
     pn.add_argument('--no-probe', action='store_true')
     pn.add_argument('--yes', '-y', action='store_true',
-                    help='非交互删除实例时显式确认（inst remove <名字> --yes）')
+                    help='非交互删除实例时显式确认（soco inst remove <名字> --yes）')
 
     ps = sub.add_parser('service', add_help=False)
     ps.add_argument('action', nargs='?', default=None,
-                    choices=['start', 'stop', 'restart', 'status'])
+                    choices=['start', 'stop', 'restart', 'status', 'enable', 'disable'])
 
     pp = sub.add_parser('probe', add_help=False)
     pp.add_argument('count', nargs='?', default='3')
@@ -4961,7 +5435,13 @@ def build_parser():
     pu.add_argument('--purge', action='store_true', help='连配置（/etc/soga）一起删')
     pu.add_argument('--yes', '-y', action='store_true', help='非交互确认')
 
-    for name in ('status', 'users', 'gate', 'doctor', 'verify', 'paths', 'help', 'version'):
+    pst = sub.add_parser('status', add_help=False)
+    pst.add_argument('target', nargs='?', help='留空查看默认主节点，填实例名查看对应多机场状态')
+
+    pus = sub.add_parser('users', add_help=False)
+    pus.add_argument('target', nargs='?', help='留空核对主节点，填实例名核对对应多机场用户数')
+
+    for name in ('gate', 'doctor', 'verify', 'paths', 'help', 'version'):
         sub.add_parser(name, add_help=False)
 
     pc = sub.add_parser('conf', add_help=False)
@@ -4976,32 +5456,46 @@ def build_parser():
     return p
 
 
-USAGE = """so-console %s · 一键部署与运维控制台
+USAGE = """soco %s · 一键部署与多机场运维控制台（统一快捷命令：soco <命令> [参数]）
 
-  交互：  so-console
-  部署：  so-console install --node-id 12 --type ss --url https://panel.example.com --webapi-key <面板的 webapi_key>
-  修复：  so-console install                 （无参数 = 向导，自动预填已有配置，支持 b 返回 / q 取消）
-  多机场：so-console inst new jp1 --node-id 13 --type vless --url https://panel2 --webapi-key <key>
-  TLS 证书：--cert-mode panel|self|file|http|dns [--cert-domain D] [--cert-dir DIR | --cert-file F --cert-key K] [--dns-provider P]
-  REALITY：reality show（查看面板下发参数）| reality gen（生成 X25519 私钥/公钥/Short ID 贴入面板）
-  日常：  status / service restart / logs / logs 50 / users
-  验证：  probe 3 | probe all | gate | doctor | verify
-  配置：  conf check（与原版 soga 模板比对）| conf show | conf keys | conf get <键名>
-  流媒体：routes setup [--area TW --uuid <UUID> --yes] | routes uuid | routes status | show | validate | disable
-  数据：  backup [--keep N] | rollback [--file <备份>] | paths
-  卸载：  uninstall [--purge] [--yes]      （默认保留 /etc/soga 配置；--purge 连配置一起删）
-  实例：  inst list | inst new <名字> … | inst restart <名字> | inst remove <名字> [--yes]
-  版本：  version | -v | --version
+  进入菜单：soco                                      （交互菜单，同时保留 so-console 兼容别名）
+  查看帮助：soco help | soco -h | soco --help
+  查看版本：soco version | soco -v | soco --version
 
-谁填什么
-  客户：节点 ID、协议、面板地址(webapi_url)、面板通信密钥(webapi_key，必须与面板一致)
-  VLESS REALITY：私钥/公钥/Short ID 配置在 XBoard 面板节点页，soco 自动拉取（soga.conf 无需填写）
-  TLS 协议额外选：证书方式 panel|self|file|http|dns（file 支持直接填目录，如 /etc/ssl/certs/）
-  自动：soga_key（授权密钥，本工程不校验）、纯 IPv6 NAT64、缺 nft/依赖库/sing-box-probe 自动补装、hosts/nft/单元/端口/验证
-  固定：type=xboard api=webapi 间隔 60s；日志默认 log_level=info（默认可读本地人数；极省磁盘用 --log-level error）
+  主节点部署与修复
+    soco install                                      交互向导（自动预填已有配置，支持 b 返回 / q 取消）
+    soco install --node-id 12 --type ss --url https://panel.example.com --webapi-key <面板密钥>
+    TLS 证书：--cert-mode panel|self|file|http|dns [--cert-domain D] [--cert-dir DIR | --cert-file F --cert-key K]
 
-配置文件：/etc/soga/soga.conf（机场/主控信息都在这）；so-console paths 可查真实路径
-证书细节：CONFIG.md §3
+  日常运维快捷命令（主节点默认省略实例名；带实例名则操作指定多机场）
+    soco status [实例名]                              中文状态总览（主节点默认 / 或指定实例详情）
+    soco start|stop|restart [实例名]                  启停或重启（主服务或指定多机场实例）
+    soco enable|disable [实例名]                      开启或取消开机自启
+    soco logs [单元|实例名] [行数]                    查看日志（也支持别名 soco log；默认主服务最后 100 行）
+    soco users [实例名]                               本地 vs 面板用户数对照
+
+  多机场实例管理（完整增删改查）
+    soco inst / soco list                             查看全部多机场实例一览表（节点/协议/状态/端口/内存/面板）
+    soco inst status <名>                             查看单个多机场实例详细中文状态
+    soco inst new [名] [参数…]                        新增多机场实例（交互向导或一行参数）
+    soco inst edit <名> [参数…]                       修改指定实例配置（重配节点/面板/密钥/证书并重启）
+    soco inst rename <旧名> <新名>                    重命名实例（同步迁移配置/私有日志/证书目录）
+    soco inst users <名> | soco inst probe <名> [N]   核对指定实例用户数 / 测试指定实例真实握手
+    soco inst remove <名> [--yes]                     删除指定实例（停服 + 删配置与私有目录）
+
+  验证、REALITY 与流媒体
+    soco probe [3|N|all]                              真实握手验证（实时逐行输出进度）
+    soco reality show | soco reality gen              查看面板下发 REALITY 参数 / 生成 X25519 私钥·公钥·Short ID
+    soco routes setup|uuid|status|show|validate|disable 流媒体分流一键配置/切换地区/改 UUID/停用
+    soco gate | soco doctor | soco verify             600s 闸门自检 / 17 项全量自检 / 指纹与适配层校验
+
+  配置、备份与卸载
+    soco conf check|show|keys|get <键名>              配置一致性审计与查看（也支持别名 soco config）
+    soco backup [--keep N] | soco rollback [文件]     备份与回滚
+    soco paths                                        查看全部真实路径与全局命令入口
+    soco uninstall [--purge] [--yes]                  卸载本项目（默认保留 /etc/soga 配置；--purge 连配置一起删）
+
+  配置文件：/etc/soga/soga.conf（主节点），/etc/soga/<实例名>.conf（多机场）；详见 CONFIG.md / CONSOLE.md
 """ % VERSION
 
 
@@ -5014,13 +5508,49 @@ CMDS = {
 }
 
 
+def resolve_command_alias(name, argv):
+    """将顶层快捷命令（及旧 soco/soga 习惯写法）归一化为标准 (cmd_name, argv)。
+
+    示例：
+      soco list               -> ('inst', ['list'])
+      soco restart            -> ('service', ['restart'])
+      soco restart jp1        -> ('inst', ['restart', 'jp1'])
+      soco log jp1 50         -> ('logs', ['jp1', '50'])
+      soco config             -> ('conf', ['show'])
+      soco config check       -> ('conf', ['check'])
+    """
+    n = (name or '').strip().lower()
+    args = list(argv or [])
+    if n in ('help', '-h', '--help', ''):
+        return 'help', []
+    if n in ('-v', '--version', 'v'):
+        return 'version', []
+    if n in ('list', 'ls'):
+        return 'inst', ['list']
+    if n == 'log':
+        args = [x for x in args if x != '-f']
+        return 'logs', args
+    if n == 'config':
+        if not args:
+            return 'conf', ['show']
+        if args[0] in ('check', 'show', 'keys', 'get'):
+            return 'conf', args
+        return 'conf', ['show', args[0]]
+    if n in ('start', 'stop', 'restart', 'enable', 'disable'):
+        if args and not args[0].startswith('-'):
+            return 'inst', [n] + args
+        return 'service', [n]
+    return n, args
+
+
 def dispatch(c, name, argv):
-    if name in ('help', '-h', '--help', ''):
+    name, argv = resolve_command_alias(name, argv)
+    if name == 'help':
         print(USAGE)
         return 0
     fn = CMDS.get(name)
     if not fn:
-        bad('未知命令：%s（so-console help）' % name)
+        bad('未知命令：%s（输入 soco help 查看全部可用命令）' % name)
         return 2
     parser = build_parser()
     try:
@@ -5031,7 +5561,7 @@ def dispatch(c, name, argv):
         return fn(c, args)
     except Cancelled:
         print()
-        warn('已取消（输入流结束 / Ctrl+C），没有做任何改动')
+        warn('已取消，没有做任何改动')
         return 130
 
 
@@ -5043,6 +5573,9 @@ def main():
         return interactive(c)
     if sys.argv[1] in ('-v', '--version'):
         return cmd_version(c, None)
+    if sys.argv[1] in ('-h', '--help', 'help'):
+        print(USAGE)
+        return 0
     rc = dispatch(c, sys.argv[1], sys.argv[2:])
     return rc if isinstance(rc, int) else 0
 

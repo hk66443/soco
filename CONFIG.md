@@ -1,11 +1,11 @@
 # CONFIG · 配置文件在哪、每个字段谁写、证书怎么弄
 
-> **占位说明**：文档里 `so**` 代指被屏蔽的程序名（真实路径看 `so-console paths`）。
+> **占位说明**：文档里 `so**` 代指被屏蔽的程序名（真实路径看 `soco paths`）。
 > - `so**.conf` = 该程序的主配置文件（`paths` 里的 `conf` 就是它）
 > - `so**_key` = 该程序配置里的**授权密钥**字段
 > - `webapi_key` / `webapi_url` / `node_id` 等不含屏蔽，按原样填
 >
-> 结论先给：**机场/主控信息都写在 `/etc/so**/so**.conf`**（真实路径用 `so-console paths` 看），
+> 结论先给：**机场/主控信息都写在 `/etc/so**/so**.conf`**（真实路径用 `soco paths` 看），
 > 多机场则是 `/etc/so**/<实例名>.conf`；证书在 `/usr/local/soco/cert/` 或你自己给的路径。
 
 ---
@@ -15,7 +15,7 @@
 | 文件 | 作用 | 谁写 |
 |---|---|---|
 | **`/etc/so**/so**.conf`** | **主配置文件 = 机场/主控信息文件**：面板类型、协议、节点 ID、面板地址、`webapi_key`、`so**_key`、间隔、日志、证书 | 控制台写；客户只需提供 4 项 |
-| `/etc/so**/<实例名>.conf` | 多机场实例，字段与主配置完全一致（`0600`） | `so-console inst new` |
+| `/etc/so**/<实例名>.conf` | 多机场实例，字段与主配置完全一致（`0600`） | `soco inst new` / `edit` |
 | `/usr/local/soco/cert/cert.pem` · `key.pem` | 业务 TLS 证书（自签或 ACME 落盘） | 控制台 / 程序 |
 | `/usr/local/soco/licence/` | 授权 sink 的自签证书（**与业务证书无关**，别混用） | 控制台 |
 | `/etc/systemd/system/soco*.service` | 服务单元（含 `LD_PRELOAD`、重启策略） | 控制台 |
@@ -24,7 +24,7 @@
 查真实路径（不同机器可能不同）：
 
 ```bash
-so-console paths
+soco paths
 #   pkg        · /root/so
 #   bin_dir    · /usr/local/soco
 #   conf       · /etc/so**/so**.conf     ← 机场/主控配置文件
@@ -54,7 +54,7 @@ so-console paths
 ### 2.1 原版模板里的可选键（都在文件里，默认关着）
 
 配置文件是**原版发行包的完整模板**（41 键 / 63 行）——下面这些键虽然在文件里，但默认值就是
-原版默认，**不用管**；要用的时候直接改值，`so-console install` 重跑**不会覆盖**它们：
+原版默认，**不用管**；要用的时候直接改值，`soco install` 重跑**不会覆盖**它们：
 
 | 分组 | 键 | 原版默认 | 作用 |
 |---|---|---|---|
@@ -66,15 +66,15 @@ so-console paths
 | 其它限制 | `user_conn_limit` `user_speed_limit` `user_tcp_limit` `node_speed_limit` | `0` | 并发连接数 / 单用户限速 / TCP 连接数 / 节点总限速（0 = 不限制） |
 | BT 防护 | `forbidden_bit_torrent` | `true` | 禁止 BT 协议 |
 
-> 想让控制台重写一遍：`so-console install …` —— 幂等，**合并式**写入：
+> 想让控制台重写一遍：`soco install …` —— 幂等，**合并式**写入：
 > 先备份 `.bak.<时间戳>`，只更新必要项，客户改过的可选值原样保留，模板外的自定义键追加到末尾。
 >
 > 审计当前文件与原版模板的差异（缺键 / 改过的可选值 / 固定项）：
 >
 > ```bash
-> so-console conf check      # 有缺键时退出码 1，适合放进巡检脚本
-> so-console conf show       # 全文（key 类脱敏）
-> so-console conf keys       # 键名清单
+> soco conf check      # 有缺键时退出码 1，适合放进巡检脚本
+> soco conf show       # 全文（key 类脱敏）
+> soco conf keys       # 键名清单
 > ```
 
 ---
@@ -94,7 +94,7 @@ so-console paths
 | 协议 | 需要证书？ | 说明 |
 |---|---|---|
 | `ss`（Shadowsocks 2022） | 不需要 | 不给 `--cert-mode` 即可 |
-| `vless` | **REALITY 无需本地证书** | REALITY 的 **私钥 (Private key) / 公钥 (Public key) / Short ID / 伪装站点 (dest)** 配置在 **XBoard 面板节点页**，由 `soco` 启动时从 `/UniProxy/config` 自动拉取；`so**.conf` 本身没有这些字段，证书项全部留空即可（可用 `so-console reality gen` 生成后贴入面板，`so-console reality show` 核验）。仅非 REALITY 的 VLESS + TLS 才需要选证书 |
+| `vless` | **REALITY 无需本地证书** | REALITY 的 **私钥 (Private key) / 公钥 (Public key) / Short ID / 伪装站点 (dest)** 配置在 **XBoard 面板节点页**，由 `soco` 启动时从 `/UniProxy/config` 自动拉取；`so**.conf` 本身没有这些字段，证书项全部留空即可（可用 `soco reality gen` 生成后贴入面板，`soco reality show` 核验）。仅非 REALITY 的 VLESS + TLS 才需要选证书 |
 | `vmess` / `trojan` / `anytls` / `hysteria` | **需要** | 必须选一种 `cert_mode`；没域名先 `self` 跑通，再换 `http`/`dns` |
 
 > 本工程使用的 `v2.18.1` 二进制里存在 `anytls_fallback_addr` / `anytls_fallback_port` 键，即**支持 anytls**；
@@ -103,24 +103,24 @@ so-console paths
 命令行等价写法：
 
 ```bash
-# 面板下发证书（REALITY / 面板里配好的证书）
-so-console install --node-id 12 --type vless --url https://panel --webapi-key <面板key> --cert-mode panel
+# VLESS REALITY（证书项全留空，由面板下发）
+soco install --node-id 12 --type vless --url https://panel --webapi-key <面板key>
 
 # 本机自签（最快能用，客户端要允许不安全）
-so-console install --node-id 12 --type trojan --url https://panel --webapi-key <面板key> \
+soco install --node-id 12 --type trojan --url https://panel --webapi-key <面板key> \
   --cert-mode self --cert-domain node.example.com
 
 # 已有证书（支持具体文件路径，也支持直接传目录自动识别）
-so-console install --node-id 12 --type trojan --url https://panel --webapi-key <面板key> \
+soco install --node-id 12 --type trojan --url https://panel --webapi-key <面板key> \
   --cert-mode file --cert-domain node.example.com \
   --cert-file /etc/ssl/fullchain.pem --cert-key /etc/ssl/privkey.pem
-so-console install --node-id 12 --type anytls --url https://panel.example.com --webapi-key <面板key> \
+soco install --node-id 12 --type anytls --url https://panel.example.com --webapi-key <面板key> \
   --cert-mode file --cert-domain node.example.com --cert-dir /etc/ssl/certs/
 
 # ACME
-so-console install --node-id 12 --type vmess --url https://panel --webapi-key <面板key> \
+soco install --node-id 12 --type vmess --url https://panel --webapi-key <面板key> \
   --cert-mode http --cert-domain node.example.com
-so-console install --node-id 12 --type anytls --url https://panel --webapi-key <面板key> \
+soco install --node-id 12 --type anytls --url https://panel --webapi-key <面板key> \
   --cert-mode dns --cert-domain node.example.com --dns-provider cloudflare
 ```
 
@@ -131,12 +131,12 @@ so-console install --node-id 12 --type anytls --url https://panel --webapi-key <
 ## 4. 改完怎么生效 / 怎么确认
 
 ```bash
-so-console install ...          # 推荐：幂等重写 + 备份 + 自动重启 + 握手验证
+soco install ...                # 推荐：幂等重写 + 备份 + 自动重启 + 握手验证
 # 或手改之后：
-systemctl restart soco          # 只重启主服务，sink / nft 不用动
-so-console doctor               # 逐项自检
-so-console users                # 本地人数 == 面板人数
-so-console probe 3              # 真实握手 3/3
+soco restart                    # 只重启主服务，sink / nft 不用动
+soco doctor                     # 逐项自检
+soco users                      # 本地人数 == 面板人数
+soco probe 3                    # 真实握手 3/3
 ```
 
 证书相关问题看这两处：

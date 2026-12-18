@@ -108,7 +108,7 @@ for pid_dir in /proc/[0-9]*; do
     esac
 done
 rm -rf "$BIN_DIR"
-rm -f /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soco /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
+rm -f /usr/local/bin/soco /usr/bin/soco /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soco-multi /usr/bin/soga-compat.sh
 rm -f /var/log/soco-watchdog.log /var/log/soco-watchdog.log.1 /var/log/soco-routes-guard.log /var/tmp/soco-watchdog-sbox.err /var/lock/soco-routes-guard.lock /var/lock/soco-ops.lock /tmp/.so-console.deploy.lock
 rm -rf /tmp/probe-multi-* /var/tmp/probe-multi-* /var/tmp/so-bin.* /var/tmp/so-clone.* /var/tmp/so-src.* /var/tmp/so-sb.* /var/tmp/so-resolv.* 2>/dev/null || true
 echo "  已删除 ${BIN_DIR}、日志/临时文件与辅助命令"

@@ -443,16 +443,21 @@ fi
 
 chmod +x "${DEST}/console/so-console" 2>/dev/null || true
 [ -x "${DEST}/console/so-console" ] || die "项目里没有 console/so-console"
-# 自动建全局入口，避免用户退出菜单后运行 `so-console status` 报 command not found
+# 统一全局命令入口：/usr/local/bin/soco 与 /usr/bin/soco 均指向主控制台；同时保留 /usr/local/bin/so-console 兼容别名
 mkdir -p /usr/local/bin 2>/dev/null || true
-if ln -sf "${DEST}/console/so-console" /usr/local/bin/so-console 2>/dev/null; then
-    say "== 项目就绪：${DEST}（全局命令：/usr/local/bin/so-console）"
+if ln -sf "${DEST}/console/so-console" /usr/local/bin/soco 2>/dev/null; then
+    [ -d /usr/bin ] && ln -sf "${DEST}/console/so-console" /usr/bin/soco 2>/dev/null || true
+    ln -sf "${DEST}/console/so-console" /usr/local/bin/so-console 2>/dev/null || true
+    say "== 项目就绪：${DEST}（全局命令：soco，示例：soco / soco help / soco status）"
 else
-    say "== 项目就绪：${DEST}（! 无法写入 /usr/local/bin/so-console，请检查权限）"
+    say "== 项目就绪：${DEST}（! 无法写入 /usr/local/bin/soco，请检查权限）"
 fi
-# 某些精简系统非登录 shell 的 PATH 只有 /usr/bin，若 so-console 仍不在 PATH 则再补一条 /usr/bin/so-console
-if ! command -v so-console >/dev/null 2>&1 && [ -d /usr/bin ]; then
-    ln -sf "${DEST}/console/so-console" /usr/bin/so-console 2>/dev/null || true
+# 某些精简系统非登录 shell 的 PATH 只有 /usr/bin，确保 soco 与 so-console 均可用
+if [ -d /usr/bin ]; then
+    [ -e /usr/bin/soco ] || ln -sf "${DEST}/console/so-console" /usr/bin/soco 2>/dev/null || true
+    if ! command -v so-console >/dev/null 2>&1; then
+        ln -sf "${DEST}/console/so-console" /usr/bin/so-console 2>/dev/null || true
+    fi
 fi
 
 # ── 2. 拉二进制（release 附件，按架构）──────────────────────────────────
@@ -575,7 +580,7 @@ if [ -d "${BIN_DIR}" ]; then
         "${DEST}/packaging/soco-watchdog.py|${BIN_DIR}/soco-watchdog.py" \
         "${DEST}/packaging/routes-guard.py|${BIN_DIR}/routes-guard.py" \
         "${DEST}/amd64/src/licence-sink.py|${BIN_DIR}/licence/sink.py" \
-        "${DEST}/packaging/soco-multi.sh|/usr/bin/soco" \
+        "${DEST}/packaging/soco-multi.sh|/usr/bin/soco-multi" \
         "${DEST}/packaging/soga-compat.sh|/usr/bin/soga"; do
         src="${pair%%|*}"; dst="${pair##*|}"
         [ -f "$src" ] || continue
@@ -619,7 +624,7 @@ if [ "$LOCK_FD_OPEN" = "1" ]; then
     exec 9>&- 2>/dev/null || true
 fi
 
-say "== 进入控制台（菜单里选 1 install 开始安装，0/q/exit 退出）"
+say "== 进入 soco 控制台（后续随时可运行 soco / soco help / soco status；菜单 0/q 退出）"
 # 清掉下载/同步期间误按进终端缓冲的字符，防止进入菜单后首条输入拼串（如 1 + 1 误触发 11 routes）
 if [ "$#" -eq 0 ] && [ -t 0 ]; then
     python3 -c 'import sys,termios; termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)' 2>/dev/null || true

@@ -32,54 +32,41 @@ soco 就是 so\*\* 2.18.1 的后端（加 soco 适配层），它的默认配置
 | `/etc/so**/{blockList,whiteList,dns.yml,geoip.dat,geosite.dat}` | 共享数据文件 |
 | `/etc/systemd/system/soco.service` | 主实例单元 |
 | `/etc/systemd/system/soco@.service` | 多实例模板（`-c /etc/so**/%i.conf`） |
-| `/usr/bin/soco` | 管理脚本 |
+| `/usr/local/bin/soco` · `/usr/bin/soco` | 统一控制台主入口（v3.0，交互菜单与 `soco inst` 全套增删改查；原 bash 脚本退居 `/usr/bin/soco-multi`） |
 
 旧的 `/etc/soco/soco.conf` 只作为备份保留，不再被任何单元引用（内容与 `/etc/so**/so**.conf` 相同，迁移可回滚）。
 
-## 3. 单实例（默认）
+## 3. 单实例（默认主节点）
 
 ```bash
-systemctl status soco
-soco list
-soco log            # journalctl -u soco
-soco config         # 打印 /etc/so**/so**.conf
-soco config node_id=ARM_NODE_ID check_interval=60   # 改主实例配置并重启
+soco status         # 默认主节点中文状态总览
+soco list           # 查看全部多机场实例（含默认主节点摘要）
+soco log            # 查看主服务日志（journalctl -u soco）
+soco conf show      # 打印 /etc/so**/so**.conf（密钥脱敏）
+soco restart        # 重启主服务
 ```
 
-改完配置：
+## 4. 多实例（每个实例一个机场 / 一个节点，v3.0 推荐 `soco inst`）
+
+交互向导或一行命令新建/修改/重命名/查看/测试多机场实例（自动建配置、自动隔离日志与缓存目录、端口冲突预检、注册并启动 `soco@<name>`）：
 
 ```bash
-systemctl restart soco
-```
+# 新增（交互向导或一行式）
+soco inst new
+soco inst new jp1 --node-id 645 --type vless --url https://panel.example.com --webapi-key KEY
 
-## 4. 多实例（每个实例一个机场 / 一个节点）
+# 查看总表与单实例详细中文状态
+soco inst                       # 等价 soco list（节点/协议/中文运行状态/端口/内存/重启/面板）
+soco inst status jp1            # 等价 soco status jp1
+soco inst users jp1             # 对照 jp1 本地 vs 面板用户数
+soco inst probe jp1 3           # 对 jp1 执行 3 用户真实握手测试
 
-一条命令新建实例（自动建配置、自动隔离日志与缓存目录、注册并启动 `soco@<name>`）：
-
-```bash
-soco new jp1 node_id=645 \
-  webapi_url=https://panel.example.com webapi_key=KEY \
-  so**_key=<REDACTED>
-```
-
-等价于：
-
-```
-/etc/so**/jp1.conf              <- 从 so**.conf 复制 + 覆盖上面这些键 + 写入私有目录
-/etc/so**/instances/jp1/        <- log_file_dir / ip_user_cache_save_dir / access_log_dir
-systemctl enable --now soco@jp1
-```
-
-管理：
-
-```bash
-soco list                       # 全部实例 + 状态 + 重启次数 + 日志目录
-soco start jp1 / stop jp1 / restart jp1
-soco log jp1 -f                 # 读实例日志（优先读实例目录里的 so**-*.log）
-soco config jp1                 # 看实例配置
-soco config jp1 check_interval=30
-soco rename jp1 jp2
-soco remove jp1                 # 停服务 + 删配置（私有目录保留）
+# 修改配置 / 重命名 / 启停 / 日志 / 删除
+soco inst edit jp1              # 预填 jp1 原有配置修改并平滑重启
+soco inst rename jp1 jp2        # 重命名并自动迁移配置、私有日志与证书目录
+soco start jp1 / soco stop jp1 / soco restart jp1
+soco log jp1 80                 # 读实例日志
+soco inst remove jp1            # 停服务 + 删配置与私有目录
 ```
 
 **端口**：每个实例的监听端口由各自面板下发（`UniProxy/config` 的 `server_port`），新建后自查是否冲突：

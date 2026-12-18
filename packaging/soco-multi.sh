@@ -306,7 +306,7 @@ cmd_uninstall() {
     rm -f "$UNIT_DIR/soco.service" "$UNIT_DIR/soco@.service" "$UNIT_DIR/soco-watchdog.service" \
           "$UNIT_DIR/soco-licence-sink.service" "$UNIT_DIR/soco-sink-redirect.service" \
           "$UNIT_DIR/soco-routes-guard.service" "$UNIT_DIR/soco-routes-guard.path" \
-          /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soco /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soga-compat.sh
+          /usr/local/bin/soco /usr/bin/soco /usr/local/bin/so-console /usr/bin/so-console /usr/bin/soga /usr/bin/soco-verify /usr/bin/soco-uninstall /usr/bin/soco-multi /usr/bin/soga-compat.sh
     rm -f "$UNIT_DIR"/*.target.wants/soco*.service "$UNIT_DIR"/*.target.wants/soco-routes-guard.path
     rm -rf "$BIN_DIR" /var/log/soco-watchdog.log /var/log/soco-watchdog.log.1 /var/log/soco-routes-guard.log /var/tmp/soco-watchdog-sbox.err /var/lock/soco-routes-guard.lock
     rm -rf /tmp/probe-multi-* /var/tmp/probe-multi-* /var/tmp/so-bin.* /var/tmp/so-clone.* /var/tmp/so-src.* /var/tmp/so-sb.* /var/tmp/so-resolv.* 2>/dev/null || true
