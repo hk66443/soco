@@ -344,14 +344,20 @@ def build_cfg(conf, node, user, port):
                 return None, None
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
                    'server_port': sport, 'uuid': uid,
-                   'flow': str(node.get('flow') or 'xtls-rprx-vision'),
                    'tls': {'enabled': True,
                            'server_name': str(tls.get('server_name') or 'www.apple.com'),
                            'utls': {'enabled': True, 'fingerprint': 'chrome'},
                            'reality': {'enabled': True,
                                        'public_key': pk,
                                        'short_id': str(tls.get('short_id') or '')}}}
-            key = 'vless|%s|%s|%s|%s' % (sport, uid, pk, tls.get('short_id') or '')
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+            flow_val = str(node.get('flow') or '').strip() if 'flow' in node else ('' if tr else 'xtls-rprx-vision')
+            if flow_val:
+                out['flow'] = flow_val
+            key = 'vless|%s|%s|%s|%s|%s|%s' % (
+                sport, uid, pk, tls.get('short_id') or '', flow_val, json.dumps(tr or {}, sort_keys=True))
     else:
         return None, None
     cfg = {'log': {'level': 'error'},
@@ -401,14 +407,30 @@ def restart(reason, extra=None):
     time.sleep(25)
 
 
+FALLBACK_PROBE_URL = os.environ.get('WATCHDOG_FALLBACK_URL', 'https://www.cloudflare.com/cdn-cgi/trace').strip()
+
+
 def probe_once(port=SOCKS_PORT):
+    """优先测本机回环 marker；若面板审计规则拦截了 127.0.0.1/geoip:private，回退公网轻量探测避免误杀健康节点。"""
     try:
         c = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
                             '--connect-timeout', '5', '--max-time', '10', 'http://127.0.0.1:%d/' % MARKER_PORT],
                            capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired:
         c = subprocess.CompletedProcess([], 124, '', 'curl timeout')
-    return (c.returncode == 0 and c.stdout.strip() == 'M'), c
+    if c.returncode == 0 and c.stdout.strip() == 'M':
+        return True, c
+    fb = FALLBACK_PROBE_URL
+    if fb and fb.lower() not in ('0', 'off', 'none', 'false'):
+        try:
+            c2 = subprocess.run(['curl', '-sS', '-x', 'socks5h://127.0.0.1:%d' % port,
+                                 '--connect-timeout', '6', '--max-time', '12', fb],
+                                capture_output=True, text=True, timeout=22)
+        except subprocess.TimeoutExpired:
+            c2 = subprocess.CompletedProcess([], 124, '', 'fallback curl timeout')
+        if c2.returncode == 0 and (('ip=' in c2.stdout) if 'cdn-cgi/trace' in fb else bool(c2.stdout.strip())):
+            return True, c2
+    return False, c
 
 
 def port_free(port, host='127.0.0.1'):

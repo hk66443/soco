@@ -21,7 +21,8 @@ import sys
 import time
 from pathlib import Path
 
-ROUTES = Path('/etc/soga/routes.toml')
+ROUTES = Path(os.environ.get('SOCO_ROUTES_FILE')
+              or (Path(os.environ.get('SOCO_CONF_DIR') or '/etc/soga') / 'routes.toml'))
 MARK = '# soco-route-tw'
 MANAGED_MARK = '# soco-route-managed'
 LOG = Path('/var/log/soco-routes-guard.log')

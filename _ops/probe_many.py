@@ -313,11 +313,16 @@ def build_cfg(conf, node, user, port):
                                  '（面板侧这个节点没配 REALITY？）' % stype)
             out = {'type': 'vless', 'tag': 'node', 'server': '127.0.0.1',
                    'server_port': sport, 'uuid': uid,
-                   'flow': str(node.get('flow') or 'xtls-rprx-vision'),
                    'tls': {'enabled': True, 'server_name': str(tls.get('server_name') or 'www.apple.com'),
                            'utls': {'enabled': True, 'fingerprint': 'chrome'},
                            'reality': {'enabled': True, 'public_key': pk,
                                        'short_id': str(tls.get('short_id') or '')}}}
+            tr = _transport(node)
+            if tr:
+                out['transport'] = tr
+            flow_val = str(node.get('flow') or '').strip() if 'flow' in node else ('' if tr else 'xtls-rprx-vision')
+            if flow_val:
+                out['flow'] = flow_val
     else:
         raise SystemExit('暂不支持该协议的自动握手探测：%s' % stype)
     return {'log': {'level': 'error'},
@@ -327,7 +332,7 @@ def build_cfg(conf, node, user, port):
 
 def main():
     raw_count = sys.argv[1].strip() if len(sys.argv) > 1 else '12'
-    if raw_count.lower() == 'all':
+    if raw_count.lower() in ('all', 'full'):
         count = None
     else:
         try:

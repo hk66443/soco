@@ -119,13 +119,26 @@ for f in routes.toml blockList whiteList dns.yml geoip.dat geosite.dat; do
     fi
 done
 
-# 5. systemd 单元
+# 5. systemd 单元与命令入口（/usr/bin/soco 统一指向主控制台，soco-multi.sh 安装到 /usr/bin/soco-multi）
 install_unit_from "$SELF_DIR/soco.service" soco.service
 install_unit_from "$SELF_DIR/soco@.service" soco@.service
 [[ -f "$SELF_DIR/soco-multi.sh" ]] || { err "缺少 soco-multi.sh"; exit 1; }
-install -m755 "$SELF_DIR/soco-multi.sh" /usr/bin/soco
+install -m755 "$SELF_DIR/soco-multi.sh" /usr/bin/soco-multi
+CONSOLE_SRC="$SELF_DIR/../console/so-console"
+if [[ -f "$CONSOLE_SRC" ]]; then
+    chmod 755 "$CONSOLE_SRC"
+    CONSOLE_ABS="$(cd "$(dirname "$CONSOLE_SRC")" && pwd)/$(basename "$CONSOLE_SRC")"
+    ln -sf "$CONSOLE_ABS" /usr/local/bin/soco
+    ln -sf "$CONSOLE_ABS" /usr/bin/soco
+    ln -sf "$CONSOLE_ABS" /usr/local/bin/so-console
+    ok "systemd: soco.service / soco@.service 已就绪，全局命令 /usr/local/bin/soco -> $CONSOLE_ABS（底层多实例 /usr/bin/soco-multi）"
+elif [[ ! -e /usr/local/bin/soco && ! -e /usr/bin/soco ]]; then
+    ln -sf /usr/bin/soco-multi /usr/bin/soco
+    ok "systemd: soco.service / soco@.service 已就绪，管理脚本 /usr/bin/soco-multi"
+else
+    ok "systemd: soco.service / soco@.service 已就绪，保留现有 soco 入口，底层多实例脚本 /usr/bin/soco-multi"
+fi
 systemctl daemon-reload
-ok "systemd: soco.service / soco@.service 已就绪，管理脚本 /usr/bin/soco"
 
 # 6. 主实例
 if systemctl list-unit-files | grep -q '^soco\.service'; then

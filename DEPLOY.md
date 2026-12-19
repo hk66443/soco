@@ -1,6 +1,6 @@
 # DEPLOY · 新机器部署（amd64 / arm64 通用）
 
-> 面向**一台全新机器**：从零装到能用，含验证、多实例、回滚（统一快捷命令 `soco` v3.0）。
+> 面向**一台全新机器**：从零装到能用，含验证、多实例、回滚（统一快捷命令 `soco` v3.1）。
 > 全流程只有三条命令是你需要记的：`soco install` → `soco probe` → `soco doctor`，其余都在 `soco` 控制台里（保留 `so-console` 兼容别名）。
 > 占位符：`<SERVER_IP>` 你的公网 IP、`<PANEL_URL>` 机场面板地址、`<NODE_ID>` / `<WEBAPI_KEY>` / `<so**_KEY>` 面板给的三件套。
 

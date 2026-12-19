@@ -1,4 +1,4 @@
-# soco（v3.0）
+# soco（v3.1）
 
 `amd64` / `arm64` 节点一键部署与多机场运维工具（支持 `ss` / `vless` / `vmess` / `trojan` / `anytls` / `hysteria`）。
 
@@ -49,18 +49,18 @@ curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh | bash
 | 命令 | 说明 |
 |---|---|
 | `soco` | 打开交互控制台（支持编号或直接输入命令） |
-| `soco help` / `soco -v` | 查看全部快捷命令帮助 / 查看版本号（`v3.0`） |
-| `soco install [参数]` | 部署 / 修复主节点（幂等，自动预填已有配置，默认 `log_level=info`） |
-| `soco status [实例名]` | 中文状态总览（省略实例名 = 默认主节点 `soco`；带实例名 = 指定多机场详情） |
-| `soco start\|stop\|restart [实例名]` | 启停或重启（主服务或指定多机场实例；也支持 `enable\|disable`） |
+| `soco help` / `soco -v` | 查看全部快捷命令帮助（支持任意子命令 `--help`）/ 查看版本号（`v3.1`） |
+| `soco install [参数]` | 部署 / 修复主节点（幂等，自动预填已有配置与证书，默认 `log_level=info`） |
+| `soco status [实例名]` | 中文状态总览（省略实例名 = 默认主节点 `soco`；带实例名 = 指定多机场详情；含 nft 规则实检） |
+| `soco start\|stop\|restart [实例名]` | 启停或重启（主服务 / `main` 或指定多机场实例；也支持 `enable\|disable`） |
 | `soco inst` / `soco list` | 多机场管理：一览 / 单实例状态 / 新增 / 修改 / 改名 / 启停 / 测握手 / 删除 |
-| `soco logs [单元\|实例名] [行数]` | 查看日志（别名 `soco log`，默认主服务最后 100 行，支持直接填实例名） |
+| `soco logs [单元\|实例名] [行数] [-f]` | 查看或实时追踪日志（别名 `soco log`，默认主服务最后 100 行，支持实例名与 `-f`） |
 | `soco users [实例名]` | 本地 vs 面板用户数对照（主节点或指定多机场实例） |
-| `soco probe [3\|N\|all]` | 真实握手验证（实时逐行输出进度） |
-| `soco reality [show\|gen]` | 查看面板下发的 VLESS REALITY 参数 / 一键生成 X25519 私钥·公钥·Short ID |
+| `soco probe [3\|N\|all]` | 真实握手验证（支持全协议与 VLESS+REALITY+gRPC/WS，实时逐行输出进度） |
+| `soco reality [show\|gen] [实例名]` | 查看面板下发的 VLESS REALITY 参数 / 一键生成 X25519 私钥·公钥·Short ID |
 | `soco routes [setup\|uuid\|status\|show\|validate\|disable]` | 流媒体分流一键配置/切换地区/改 UUID（amd64/arm64 通用） |
 | `soco gate` / `soco doctor` / `soco verify` | 600 秒闸门自检 / 17 项全量自检 / 指纹与适配层校验 |
-| `soco conf [check\|show\|keys\|get]` / `soco paths` | 配置一致性审计（别名 `soco config`）/ 查看真实路径 |
+| `soco conf [check\|show\|keys\|get] [实例名]` / `soco paths` | 配置一致性审计（别名 `soco config`，支持实例名）/ 查看真实路径 |
 | `soco backup [--keep N]` / `soco rollback [文件]` | 备份与回滚 |
 | `soco uninstall [--purge] [--yes]` | 卸载（默认保留 `/etc/soga` 配置，加 `--purge` 一并清理） |
 
@@ -70,6 +70,11 @@ curl -fsSL https://raw.githubusercontent.com/hk66443/soco/main/install.sh | bash
 - 判断节点是否正常以 `soco probe` 真实握手为准，不要只看端口监听。
 - 本地授权 sink 监听 `127.0.0.1:38443`（nft 转发 `127.0.0.1:443`），不占用公网 443。
 - 多机场每实例约占 80–95 MB 内存，端口由各自面板下发，不能冲突；用 `soco inst` 统一增删改查。
+
+## v3.1 更新要点
+
+- **紧凑交互布局与清晰层级**：全控制台主菜单、所有子菜单与向导选项统一改为紧凑 `[编号] 描述` 排版（消除编号与文字间的长空白），收紧键值对齐宽度，修正 ANSI/中文宽度计算；多机场选实例按 `b`/`0` 返回上一级子菜单，证书向导支持内部逐级按 `b` 返回并完整预填已有证书参数，卸载成功后自动退出控制台。
+- **核心逻辑与可靠性修复**：修复已有配置向导输入 `auto` 隐藏新密钥、`soco inst edit` 命令行证书覆盖与切协议校验、多机场部署覆盖全局 `LogLevelMax`、VLESS+REALITY+gRPC/WS 握手与探活、`watchdog` 回环拦截公网回退、`status` nft 规则实检、多机场端口冲突与就绪等待、`uninstall` 保留原版 `soga.service`、`soco restart main` / `soco logs -f` / `soco <cmd> --help` / `soco config <实例名>` 及 `install.sh` 管道带参交互支持。
 
 ## 详细文档
 

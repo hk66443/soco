@@ -563,7 +563,7 @@ elif [ "$need_sb" = "1" ]; then
             say "   ! sing-box-probe 解包/校验失败（不影响主服务运行，可稍后重试或手动放入 ${BIN_DIR}/sing-box-probe）"
         fi
     else
-        say "   ! sing-box-probe 下载失败（${raw_sb_url}），不影响主服务运行，可稍后用 so-console install 补装"
+        say "   ! sing-box-probe 下载失败（${raw_sb_url}），不影响主服务运行，可稍后用 soco install 补装"
     fi
     rm -rf "$tmpsb"
 else
@@ -628,9 +628,10 @@ say "== 进入 soco 控制台（后续随时可运行 soco / soco help / soco st
 # 清掉下载/同步期间误按进终端缓冲的字符，防止进入菜单后首条输入拼串（如 1 + 1 误触发 11 routes）
 if [ "$#" -eq 0 ] && [ -t 0 ]; then
     python3 -c 'import sys,termios; termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)' 2>/dev/null || true
-elif [ "$#" -eq 0 ] && [ ! -t 0 ] && [ -r /dev/tty ]; then
-    # 兼容 `curl -fsSL .../install.sh | bash`（stdin 是管道）：显式把控制终端绑回 /dev/tty 以便交互
+elif [ ! -t 0 ] && [ -r /dev/tty ]; then
+    # 兼容 `curl -fsSL .../install.sh | bash` 与 `... | bash -s -- install`（stdin 是管道）：
+    # 显式把控制终端绑回 /dev/tty，使无参菜单与带参向导均可正常交互
     python3 -c 'import termios; f=open("/dev/tty","rb"); termios.tcflush(f.fileno(), termios.TCIFLUSH); f.close()' 2>/dev/null || true
-    exec "${DEST}/console/so-console" </dev/tty
+    exec "${DEST}/console/so-console" "$@" </dev/tty
 fi
 exec "${DEST}/console/so-console" "$@"

@@ -32,7 +32,7 @@ soco 就是 so\*\* 2.18.1 的后端（加 soco 适配层），它的默认配置
 | `/etc/so**/{blockList,whiteList,dns.yml,geoip.dat,geosite.dat}` | 共享数据文件 |
 | `/etc/systemd/system/soco.service` | 主实例单元 |
 | `/etc/systemd/system/soco@.service` | 多实例模板（`-c /etc/so**/%i.conf`） |
-| `/usr/local/bin/soco` · `/usr/bin/soco` | 统一控制台主入口（v3.0，交互菜单与 `soco inst` 全套增删改查；原 bash 脚本退居 `/usr/bin/soco-multi`） |
+| `/usr/local/bin/soco` · `/usr/bin/soco` | 统一控制台主入口（v3.1，紧凑交互菜单与 `soco inst` 全套增删改查；原 bash 脚本退居 `/usr/bin/soco-multi`） |
 
 旧的 `/etc/soco/soco.conf` 只作为备份保留，不再被任何单元引用（内容与 `/etc/so**/so**.conf` 相同，迁移可回滚）。
 
@@ -46,7 +46,7 @@ soco conf show      # 打印 /etc/so**/so**.conf（密钥脱敏）
 soco restart        # 重启主服务
 ```
 
-## 4. 多实例（每个实例一个机场 / 一个节点，v3.0 推荐 `soco inst`）
+## 4. 多实例（每个实例一个机场 / 一个节点，v3.1 推荐 `soco inst`）
 
 交互向导或一行命令新建/修改/重命名/查看/测试多机场实例（自动建配置、自动隔离日志与缓存目录、端口冲突预检、注册并启动 `soco@<name>`）：
 

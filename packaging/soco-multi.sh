@@ -171,14 +171,42 @@ cmd_rename() {
     [[ "$new" =~ ^[a-z0-9_]{2,16}$ ]] || { err "新实例名只能用小写字母/数字/_，长度 2-16 位：$new"; exit 2; }
     [[ -f "$(conf_of "$old")" ]] || { err "实例不存在: $old"; exit 1; }
     [[ -f "$(conf_of "$new")" ]] && { err "目标实例已存在: $new"; exit 1; }
-    systemctl disable --now "soco@$old" >/dev/null 2>&1
+    local was_active=0 was_enabled=0 ts_tag
+    systemctl is-active --quiet "soco@$old" 2>/dev/null && was_active=1
+    systemctl is-enabled --quiet "soco@$old" 2>/dev/null && was_enabled=1
+    ts_tag="$(date +%Y%m%d%H%M%S)"
+    systemctl disable --now "soco@$old" >/dev/null 2>&1 || true
     mv "$(conf_of "$old")" "$(conf_of "$new")"
-    [[ -d "$INST_DIR/$old" ]] && mv "$INST_DIR/$old" "$INST_DIR/$new"
-    [[ -d "$BIN_DIR/cert/$old" ]] && mv "$BIN_DIR/cert/$old" "$BIN_DIR/cert/$new"
-    set_kv "$(conf_of "$new")" log_file_dir "$INST_DIR/$new/"
-    set_kv "$(conf_of "$new")" ip_user_cache_save_dir "$INST_DIR/$new/"
-    set_kv "$(conf_of "$new")" access_log_dir "$INST_DIR/$new/access_log"
-    systemctl enable --now "soco@$new" >/dev/null 2>&1
+    if [[ -d "$INST_DIR/$old" ]]; then
+        [[ -e "$INST_DIR/$new" ]] && mv "$INST_DIR/$new" "$INST_DIR/$new.stale.$ts_tag"
+        mv "$INST_DIR/$old" "$INST_DIR/$new"
+    fi
+    if [[ -d "$BIN_DIR/cert/$old" ]]; then
+        [[ -e "$BIN_DIR/cert/$new" ]] && mv "$BIN_DIR/cert/$new" "$BIN_DIR/cert/$new.stale.$ts_tag"
+        mv "$BIN_DIR/cert/$old" "$BIN_DIR/cert/$new"
+    fi
+    local new_conf; new_conf="$(conf_of "$new")"
+    set_kv "$new_conf" log_file_dir "$INST_DIR/$new/"
+    set_kv "$new_conf" ip_user_cache_save_dir "$INST_DIR/$new/"
+    set_kv "$new_conf" access_log_dir "$INST_DIR/$new/access_log"
+    # 同步改写实例私有证书路径（如 /usr/local/soco/cert/<old>/ -> /usr/local/soco/cert/<new>/）
+    for ck in cert_file key_file; do
+        local cv; cv="$(awk -F= -v k="$ck" '$1==k {sub(/^[^=]*=/,""); print; exit}' "$new_conf")"
+        if [[ -n "$cv" && "$cv" == *"$BIN_DIR/cert/$old"* ]]; then
+            set_kv "$new_conf" "$ck" "${cv//$BIN_DIR\/cert\/$old/$BIN_DIR\/cert\/$new}"
+        fi
+    done
+    systemctl daemon-reload
+    if [[ "$was_active" -eq 1 ]]; then
+        systemctl start soco-licence-sink soco-sink-redirect >/dev/null 2>&1 || true
+        if [[ "$was_enabled" -eq 1 ]]; then
+            systemctl enable --now "soco@$new" >/dev/null 2>&1 || true
+        else
+            systemctl start "soco@$new" >/dev/null 2>&1 || true
+        fi
+    elif [[ "$was_enabled" -eq 1 ]]; then
+        systemctl enable "soco@$new" >/dev/null 2>&1 || true
+    fi
     ok "已重命名 $old -> $new"
 }
 
@@ -363,19 +391,19 @@ cmd_uninstall() {
 }
 
 menu() {
-    msg "soco 管理菜单"
-    msg "  soco list                          - 列出实例及状态"
-    msg "  soco new <name> [k=v ...]          - 新建实例"
-    msg "  soco remove <name> [name...]       - 删除实例"
-    msg "  soco rename <old> <new>            - 重命名实例"
-    msg "  soco start|stop|restart [name]     - 启停实例（省略 name = 全部）"
-    msg "  soco status [name]                 - 看 systemd 状态"
-    msg "  soco enable|disable [name]         - 开机自启"
-    msg "  soco log [name] [-f]               - 看实例日志"
-    msg "  soco config [name] [k=v ...]       - 读/改实例配置"
-    msg "  soco update <文件|URL> [lib]       - 更新主程序/适配层"
-    msg "  soco uninstall                     - 卸载"
-    msg "  soco version                       - 版本"
+    msg "soco-multi 底层多实例脚本（日常运维推荐直接使用统一控制台：soco / soco inst）"
+    msg "  soco-multi list                          - 列出实例及状态"
+    msg "  soco-multi new <name> [k=v ...]          - 新建实例"
+    msg "  soco-multi remove <name> [name...]       - 删除实例"
+    msg "  soco-multi rename <old> <new>            - 重命名实例"
+    msg "  soco-multi start|stop|restart [name]     - 启停实例（省略 name = 全部）"
+    msg "  soco-multi status [name]                 - 看 systemd 状态"
+    msg "  soco-multi enable|disable [name]         - 开机自启"
+    msg "  soco-multi log [name] [-f]               - 看实例日志"
+    msg "  soco-multi config [name] [k=v ...]       - 读/改实例配置"
+    msg "  soco-multi update <文件|URL> [lib]       - 更新主程序/适配层"
+    msg "  soco-multi uninstall                     - 卸载"
+    msg "  soco-multi version                       - 版本"
 }
 
 cmd_version() { "$SOCo_BIN" -v 2>/dev/null | awk 'NR==1' || true; }

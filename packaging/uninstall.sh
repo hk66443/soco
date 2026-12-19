@@ -174,7 +174,7 @@ fi
 
 echo ""
 echo "=== 7. 备份目录 ==="
-BACKUPS="$(ls -d /root/soco-backup-* 2>/dev/null | tail -5)"
+BACKUPS="$(ls -d /root/so-backup-*.tar.gz /root/soco-backup-* 2>/dev/null | tail -5)"
 if [ -n "$BACKUPS" ]; then
     echo "$BACKUPS"
 else
